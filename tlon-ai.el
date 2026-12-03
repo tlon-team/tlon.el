@@ -1105,20 +1105,38 @@ When INTERACTIVE-P is non-nil (which the `interactive' spec sets to t),
 (background, strategy `both') instead of processing the entry at point."
   (interactive (list t))
   (require 'tlon-bib)
-  (if target
-      (tlon-ai--get-abstract-for-target target)
-    (if (tlon-bib--should-dispatch-to-batch-p interactive-p)
-        (tlon-batch-set-abstracts (buffer-file-name) 'both)
-      (if (tlon-fetch-and-set-abstract nil preserve-existing)
-          (let ((buf (current-buffer)))
-            (run-with-idle-timer 0 nil (lambda ()
-                                        (when (buffer-live-p buf)
-                                          (with-current-buffer buf
-                                            (tlon-ai-batch-continue))))))
-        (tlon-get-abstract-with-ai nil nil nil preserve-existing)))))
+  (cond
+   (target (tlon-ai--get-abstract-for-target target))
+   ((tlon-bib--should-dispatch-to-batch-p interactive-p)
+    (tlon-batch-set-abstracts (buffer-file-name) 'both))
+   (tlon-ai-batch-fun
+    (let ((buf (current-buffer)))
+      (tlon-fetch-and-set-abstract--single-async
+       preserve-existing
+       (lambda (status)
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (if (eq status 'missing)
+                 (tlon-get-abstract-with-ai nil nil nil preserve-existing)
+               (tlon-ai--schedule-batch-continue buf))))))))
+   ((tlon-fetch-and-set-abstract nil preserve-existing)
+    (tlon-ai--schedule-batch-continue (current-buffer)))
+   (t (tlon-get-abstract-with-ai nil nil nil preserve-existing))))
 
+(defun tlon-ai--schedule-batch-continue (buffer)
+  "Run `tlon-ai-batch-continue' in BUFFER when Emacs is next idle."
+  (run-with-idle-timer 0 nil (lambda ()
+                               (when (buffer-live-p buffer)
+                                 (with-current-buffer buffer
+                                   (tlon-ai-batch-continue))))))
+
+(declare-function tlon-bib-fetch-abstract-async "tlon-bib")
+(declare-function tlon-abstract-cleanup "tlon-bib")
+(declare-function tlon-fetch-and-set-abstract--single-async "tlon-bib")
 (defun tlon-ai--get-abstract-for-target (target)
-  "Fetch an abstract for captured TARGET without consulting the selection."
+  "Fetch an abstract for captured TARGET without consulting the selection.
+The metadata lookup runs in the background, so a timer or process
+sentinel may call this function."
   (let ((target (copy-sequence target))
         (stage "target validation")
         finished)
@@ -1134,7 +1152,34 @@ When INTERACTIVE-P is non-nil (which the `interactive' spec sets to t),
          (failed (err)
            (if finished
                (signal (car err) (cdr err))
-             (finish 'failed (format "Abstract %s failed (%s)" stage (car err))))))
+             (finish 'failed (format "Abstract %s failed (%s)" stage (car err)))))
+         (generate ()
+           (setq stage "source extraction")
+           (let ((text (tlon-get-string-dwim (plist-get target :file)))
+                 (language (tlon-get-language-code-from-name (plist-get target :language)))
+                 (tlon-ai-edit-prompt nil)
+                 (gptel-context nil)
+                 (gptel-use-context nil))
+             (unless (and text language)
+               (user-error "Abstract operation lacks source text or language"))
+             (setq stage "AI request")
+             (tlon-ai-get-abstract-common
+              tlon-ai-get-abstract-prompts text language
+              (lambda (response _info)
+                (unless finished
+                  (condition-case err
+                      (if (and (stringp response)
+                               (not (string-empty-p (string-trim response))))
+                          (store response)
+                        (finish 'failed "Abstract request returned no text"))
+                    (error (failed err))))))))
+         (lookup-done (value error)
+           (unless finished
+             (condition-case err
+                 (cond (value (store (tlon-abstract-cleanup value)))
+                       (error (failed error))
+                       (t (generate)))
+               (error (failed err))))))
       (condition-case err
           (if (tlon-ai--target-existing-abstract target)
               (finish 'preserved)
@@ -1143,31 +1188,10 @@ When INTERACTIVE-P is non-nil (which the `interactive' spec sets to t),
                    (db (plist-get target :db))
                    (get-field (lambda (field)
                                 (ebib-unbrace (ebib-db-get-field-value
-                                               field key db 'noerror))))
-                   (value (tlon-bib--fetch-abstract
-                           (funcall get-field "doi") (funcall get-field "isbn")
-                           (funcall get-field "url"))))
-              (if value
-                  (store (tlon-abstract-cleanup value))
-                (setq stage "source extraction")
-                (let ((text (tlon-get-string-dwim (plist-get target :file)))
-                      (language (tlon-get-language-code-from-name (plist-get target :language)))
-                      (tlon-ai-edit-prompt nil)
-                      (gptel-context nil)
-                      (gptel-use-context nil))
-                  (unless (and text language)
-                    (user-error "Abstract operation lacks source text or language"))
-                  (setq stage "AI request")
-                  (tlon-ai-get-abstract-common
-                   tlon-ai-get-abstract-prompts text language
-                   (lambda (response _info)
-                     (unless finished
-                       (condition-case err
-                           (if (and (stringp response)
-                                    (not (string-empty-p (string-trim response))))
-                               (store response)
-                             (finish 'failed "Abstract request returned no text"))
-                         (error (failed err))))))))))
+                                               field key db 'noerror)))))
+              (tlon-bib-fetch-abstract-async
+               (funcall get-field "doi") (funcall get-field "isbn")
+               (funcall get-field "url") #'lookup-done)))
         (error (failed err))))))
 
 (defun tlon-ai--check-abstract-target (target)

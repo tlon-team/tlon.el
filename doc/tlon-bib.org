@@ -52,6 +52,14 @@ The user option ~tlon-bib-replace-citations-model~ specifies the AI model used b
 
 When set to ~nil~, the default ~gptel-model~ is used. See ~gptel-extras-ai-models~ for available backend and model combinations.
 
+** Background abstract request time limit
+:PROPERTIES:
+:CUSTOM_ID: h:abstract-fetch-timeout
+:END:
+
+#+vindex: tlon-bib-abstract-fetch-timeout
+The user option ~tlon-bib-abstract-fetch-timeout~ sets how many seconds each background abstract request may take (default 30). It applies to the Crossref and Google Books requests and to the DOI redirect made by ~tlon-bib-fetch-abstract-async~ ([[#h:fetch-abstract-async][Background abstract lookup]]), which the batch driver and captured Ebib operations use. It replaces ~tlon-batch-abstract-non-ai-timeout~, which remains as an obsolete alias.
+
 ** AI model for adding missing citations
 :PROPERTIES:
 :CUSTOM_ID: h:add-missing-citations-model
@@ -90,9 +98,23 @@ The command first checks whether proceeding is allowed based on ~tlon-abstract-o
 
 Programmatic callers may pass =PRESERVE-EXISTING= to skip an existing abstract without prompting. The field is checked again after fetching, so an abstract added while a network request yields is preserved. The original buffer is retained, and a changed entry or Ebib database stops the write. Ordinary interactive overwrite confirmation is requested only once.
 
-If Zotra reports that no translator returned metadata, the command reports that result and continues to the next source. The combined non-AI/AI command can then use its existing AI summarization step. Other Zotra errors, including authentication, network and programming failures, remain errors in both single-entry and batch calls. DOI-only entries also reach Zotra when CrossRef returns no abstract.
+If Zotra reports that no translator returned metadata, the command reports that result and continues to the next source. The combined non-AI/AI command can then use its existing AI summarization step. Other Zotra errors, including authentication, network and programming failures, remain errors: a single-entry call signals them, the legacy per-entry batch reports them and moves to the next entry without an AI abstract, and ~tlon-batch-set-abstracts~ logs them. DOI-only entries also reach Zotra when CrossRef returns no abstract.
 
 When invoked interactively from a BibTeX buffer with the Summarize =batch= infix (~tlon-ai-batch-fun~) set, the command delegates to ~tlon-batch-set-abstracts~ with strategy =non-ai= ([[#h:batch-set-abstracts][Batch set abstracts]]), which runs in the background without widening or saving the current buffer. Outside a BibTeX buffer, or when the infix is unset, the command still uses the legacy per-entry path driven by ~tlon-ai-batch-continue~.
+
+Without the infix, the command waits for the network while it looks the entry up, which only a command may do. With the infix set, the legacy per-entry path runs its later entries from timers, so each entry is looked up in the background with ~tlon-bib-fetch-abstract-async~ ([[#h:fetch-abstract-async][Background abstract lookup]]) and the next entry starts only after the answer arrives. The command then returns immediately, with =nil=.
+
+*** Background abstract lookup
+:PROPERTIES:
+:CUSTOM_ID: h:fetch-abstract-async
+:END:
+
+#+findex: tlon-bib-fetch-abstract-async
+The function ~tlon-bib-fetch-abstract-async~ looks up an abstract by DOI, ISBN or URL without making Emacs wait for the network, so timers, process sentinels and hooks may call it. It tries the same sources in the same order as ~tlon-fetch-and-set-abstract~: Crossref, Google Books, then Zotra with the URL or the address the DOI redirects to. The Crossref and Google Books requests and the DOI redirect each run in a =curl= subprocess limited to ~tlon-bib-abstract-fetch-timeout~ seconds ([[#h:abstract-fetch-timeout][Background abstract request time limit]]). Zotra itself queries only the local translation server, for at most five seconds.
+
+The callback is called once with two arguments: the abstract, or =nil=, and an error, or =nil=. A source that has no record of the work (an HTTP 404 answer, say) moves the lookup on to the next source. A source that fails, because its request failed or timed out, its answer could not be read, or Zotra signaled an error other than finding no translator, is logged to =*Messages*= without showing it, and the lookup also moves on. The error is passed to the callback only when no source found an abstract, so a caller can tell a failed lookup from a work with no abstract.
+
+Interactive commands that look up a single entry keep the synchronous lookup, which can show a certificate question if a server needs one.
 
 *** Batch set abstracts
 :PROPERTIES:
@@ -106,9 +128,11 @@ The command returns immediately; all work happens in the background on a hidden 
 
 The three strategies work as follows:
 
-- =non-ai=: scans the file and tries CrossRef (via DOI), Google Books (via ISBN), and Zotra (via URL) for each entry without an abstract. Runs one entry per idle tick so Emacs stays responsive.
+- =non-ai=: scans the file and tries CrossRef (via DOI), Google Books (via ISBN), and Zotra (via URL or DOI) for each entry without an abstract. Each entry is looked up in the background with ~tlon-bib-fetch-abstract-async~ ([[#h:fetch-abstract-async][Background abstract lookup]]), and the next entry starts after the answer arrives, so Emacs never waits on the network.
 - =ai=: queues every entry without an abstract that has an associated text file and sends each to the summarization model using the language-specific prompt from ~tlon-ai-get-abstract-prompts~.
-- =both=: runs the non-AI pass first; any entry for which non-AI sources fail but that has an associated text file is queued for the AI pass.
+- =both=: looks each entry up in the background as =non-ai= does; when the non-AI sources find nothing or fail and the entry has an associated text file, sends it to the summarization model before moving to the next entry.
+
+An answer that arrives after the batch was stopped, or after a new batch started, is ignored, so it can neither write to the file nor restart the batch.
 
 If the user's BibTeX buffer for the target file has unsaved edits, the command errors out. If it is unmodified, it is quietly reverted when the batch completes so the new abstracts become visible.
 

@@ -11,6 +11,7 @@
 (require 'ert)
 (require 'tlon-bib)
 (require 'tlon-md)
+(require 'doi-utils)
 
 ;;;; tlon-abstract-cleanup
 
@@ -288,6 +289,192 @@ uses. If CALLS is a cons cell, push each call's arguments onto its car."
 	(tlon-bib-do-replace-keys-with-citations 'audio "es")
 	(should (equal (buffer-string) "A Smith, ‘T’. B ‘T’."))
 	(should (= (length (car calls)) 1))))))
+
+;;;; Background abstract lookup
+
+(defconst tlon-bib-test--fake-curl
+  "#!/bin/sh
+for arg; do url=$arg; done
+printf '%s\n' \"$*\" >> \"$FAKE_CURL_LOG\"
+case $url in
+  *api.crossref.org*) mode=$FAKE_CROSSREF ;;
+  *googleapis.com*) mode=$FAKE_BOOKS ;;
+  *) printf 'https://publisher.example/article'; exit 0 ;;
+esac
+case $mode in
+  ok-crossref) printf '{\"message\":{\"abstract\":\"Crossref abstract \\303\\251\"}}\n200' ;;
+  ok-books) printf '{\"items\":[{\"volumeInfo\":{\"description\":\"Book description\"}}]}\n200' ;;
+  missing) printf '{}\n404' ;;
+  garbage) printf 'not json\n200' ;;
+  *) exit 28 ;;
+esac
+"
+  "Shell script that stands in for curl, answering by URL and environment.")
+
+(defmacro tlon-bib-test-with-fake-curl (crossref books &rest body)
+  "Run BODY with a fake curl answering Crossref with CROSSREF, Books with BOOKS.
+BODY can read the curl invocations from the variable `curl-log'."
+  (declare (indent 2))
+  `(let* ((dir (make-temp-file "tlon-fake-curl-" t))
+          (curl-log (expand-file-name "log" dir))
+          (exec-path (cons dir exec-path))
+          (process-environment
+           (append (list (concat "FAKE_CURL_LOG=" curl-log)
+                         (concat "FAKE_CROSSREF=" ,crossref)
+                         (concat "FAKE_BOOKS=" ,books))
+                   process-environment)))
+     (unwind-protect
+         (progn
+           (with-temp-file (expand-file-name "curl" dir)
+             (insert tlon-bib-test--fake-curl))
+           (set-file-modes (expand-file-name "curl" dir) #o755)
+           (cl-letf (((symbol-function 'url-retrieve-synchronously)
+                      (lambda (&rest _) (ert-fail "Waited on the network")))
+                     ((symbol-function 'call-process)
+                      (lambda (&rest _) (ert-fail "Ran a blocking process"))))
+             ,@body))
+       (delete-directory dir t))))
+
+(defun tlon-bib-test--lookup (doi isbn url)
+  "Run `tlon-bib-fetch-abstract-async' on DOI, ISBN and URL; return its answer.
+Fail if the callback ran before the function returned."
+  (let (answer)
+    (tlon-bib-fetch-abstract-async
+     doi isbn url (lambda (value error) (setq answer (list :value value :error error))))
+    (when (or doi isbn)
+      (should-not answer))
+    (with-timeout (10 (ert-fail "No answer"))
+      (while (not answer) (accept-process-output nil 0.05)))
+    answer))
+
+(ert-deftest tlon-bib-fetch-abstract-async-decodes-crossref ()
+  "Crossref answers are decoded as UTF-8 and requests carry the time limit."
+  (tlon-bib-test-with-fake-curl "ok-crossref" "ok-books"
+    (let* ((tlon-bib-abstract-fetch-timeout 7)
+           (answer (tlon-bib-test--lookup "10.1/x" "123" nil))
+           (call (with-temp-buffer (insert-file-contents curl-log) (buffer-string))))
+      (should (equal answer '(:value "Crossref abstract é" :error nil)))
+      (should (string-match-p "--disable --silent --globoff --max-time 7 " call))
+      (should (string-match-p "api.crossref.org/works/10.1/x" call))
+      (should-not (string-match-p "googleapis" call)))))
+
+(ert-deftest tlon-bib-fetch-abstract-async-moves-past-missing-and-garbage ()
+  "A missing record or unreadable answer moves on to Google Books."
+  (dolist (crossref '("missing" "garbage"))
+    (tlon-bib-test-with-fake-curl crossref "ok-books"
+      (should (equal (tlon-bib-test--lookup "10.1/x" "123" nil)
+                     '(:value "Book description" :error nil))))))
+
+(ert-deftest tlon-bib-fetch-abstract-async-reports-failure-after-zotra ()
+  "A failed source is reported when no other source finds an abstract."
+  (tlon-bib-test-with-fake-curl "fail" "missing"
+    (let (zotra-urls)
+      (cl-letf (((symbol-function 'tlon-bib--zotra-abstract)
+                 (lambda (url) (push url zotra-urls) nil)))
+        (let ((answer (tlon-bib-test--lookup "10.1/x" "123" nil)))
+          (should-not (plist-get answer :value))
+          (should (eq (car (plist-get answer :error)) 'tlon-bib-fetch-error))
+          (should (equal zotra-urls '("https://publisher.example/article"))))))))
+
+(ert-deftest tlon-bib-fetch-abstract-async-zotra-uses-redirect ()
+  "Zotra receives the entry URL and the address the DOI redirects to."
+  (tlon-bib-test-with-fake-curl "missing" "missing"
+    (let (zotra-urls)
+      (cl-letf (((symbol-function 'tlon-bib--zotra-abstract)
+                 (lambda (url)
+                   (push url zotra-urls)
+                   (when (string-prefix-p "https://publisher" url) "Zotra abstract"))))
+        (should (equal (tlon-bib-test--lookup "10.1/x" nil "https://site.example/page")
+                       '(:value "Zotra abstract" :error nil)))
+        (should (equal (reverse zotra-urls)
+                       '("https://site.example/page" "https://publisher.example/article")))))))
+
+(ert-deftest tlon-bib-fetch-abstract-async-zotra-error-is-failure ()
+  "A Zotra error other than a missing translator ends as a reported failure."
+  (cl-letf (((symbol-function 'tlon-bib--zotra-abstract)
+             (lambda (_) (user-error "JSON parse error: Unauthorized"))))
+    (should (equal (tlon-bib-test--lookup nil nil "https://site.example/page")
+                   '(:value nil :error (user-error "JSON parse error: Unauthorized"))))))
+
+;;;; Batch driver
+
+(defmacro tlon-bib-test-with-batch (&rest body)
+  "Run BODY with a two-entry bib file and captured timers and lookups.
+BODY can use `file', `timers' (a list of (FUNCTION . ARGS)), `lookups'
+\(callbacks, newest first) and `run-timer', which runs the newest timer."
+  (declare (indent 0))
+  `(let* ((file (make-temp-file "tlon-batch-" nil ".bib"
+                                "@article{First2026,\n  title = {First},\n  doi = {10.1/first},\n}\n\n@article{Second2026,\n  title = {Second},\n  doi = {10.1/second},\n}\n"))
+          (tlon-batch-abstract-progress-file (make-temp-file "tlon-batch-progress-"))
+          (tlon-ai-batch-fun nil)
+          timers lookups)
+     (cl-letf (((symbol-function 'run-with-idle-timer)
+                (lambda (_secs _repeat fn &rest args) (push (cons fn args) timers)))
+               ((symbol-function 'run-with-timer)
+                (lambda (_secs _repeat fn &rest args) (push (cons fn args) timers)))
+               ((symbol-function 'tlon-bib-fetch-abstract-async)
+                (lambda (_doi _isbn _url callback) (push callback lookups))))
+       (cl-flet ((run-timer () (let ((timer (pop timers))) (apply (car timer) (cdr timer)))))
+         (unwind-protect
+             (progn ,@body)
+           (when tlon-batch-abstract--active-p (tlon-batch-abstract-stop))
+           (delete-file file)
+           (delete-file tlon-batch-abstract-progress-file))))))
+
+(defun tlon-bib-test--work-abstract (key)
+  "Return the abstract of KEY in the batch work buffer."
+  (tlon-batch-abstract--call-at-entry
+   key (lambda () (bibtex-extras-get-field "abstract"))))
+
+(ert-deftest tlon-batch-abstract-non-ai-advances-from-answer ()
+  "The non-AI pass waits for the background answer before the next entry."
+  (tlon-bib-test-with-batch
+    (tlon-batch-set-abstracts file 'non-ai)
+    (run-timer)
+    (should (= (length lookups) 1))
+    (should-not timers)
+    (funcall (car lookups) "Fresh abstract" nil)
+    (should (equal (tlon-bib-test--work-abstract "First2026") "Fresh abstract."))
+    (should (eq (caar timers) #'tlon-batch-abstract--non-ai-step))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (should (string-match-p "Fresh abstract" (buffer-string))))))
+
+(ert-deftest tlon-batch-abstract-ignores-late-answer-after-stop ()
+  "An answer for a stopped or replaced batch changes nothing."
+  (tlon-bib-test-with-batch
+    (tlon-batch-set-abstracts file 'non-ai)
+    (run-timer)
+    (let ((stale (car lookups)))
+      (tlon-batch-abstract-stop)
+      (funcall stale "Late abstract" nil)
+      (should-not timers)
+      (should-not (get-buffer tlon-batch-abstract--work-buffer-name))
+      (tlon-batch-set-abstracts file 'non-ai)
+      (run-timer)
+      (funcall stale "Late abstract" nil)
+      (should-not timers)
+      (should-not (tlon-bib-test--work-abstract "First2026"))
+      (funcall (car lookups) nil nil)
+      (should (eq (caar timers) #'tlon-batch-abstract--non-ai-step)))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (should-not (string-match-p "Late abstract" (buffer-string))))))
+
+(ert-deftest tlon-batch-abstract-both-falls-back-after-answer ()
+  "The interleaved pass sends an entry to AI only after the lookup finds nothing."
+  (tlon-bib-test-with-batch
+    (let (fired)
+      (cl-letf (((symbol-function 'ebib-extras-get-text-file) (lambda () "/tmp/source.txt"))
+                ((symbol-function 'tlon-batch-abstract--file-too-large-p) #'ignore)
+                ((symbol-function 'tlon-batch-abstract--both-fire-ai)
+                 (lambda (key _num file _advance)
+                   (setq fired (list key file (bibtex-extras-get-field "doi"))))))
+        (tlon-batch-set-abstracts file 'both)
+        (run-timer)
+        (should-not fired)
+        (funcall (car lookups) nil '(tlon-bib-fetch-error "Crossref" 28))
+        (should (equal fired '("First2026" "/tmp/source.txt" "10.1/first")))))))
 
 (provide 'tlon-bib-test)
 ;;; tlon-bib-test.el ends here

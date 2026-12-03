@@ -39,6 +39,7 @@
 (require 'tlon-ai)
 (require 'tlon-core)
 (require 'transient)
+(require 'url-util)
 
 ;;;; User options
 
@@ -126,10 +127,15 @@ request.  Set to 0 to disable."
   :type 'file
   :group 'tlon-bib)
 
-(defcustom tlon-batch-abstract-non-ai-timeout 30
-  "Timeout in seconds for synchronous HTTP requests in the non-AI pass.
-Applies to CrossRef and Google Books lookups via
-`url-retrieve-synchronously'."
+(define-obsolete-variable-alias 'tlon-batch-abstract-non-ai-timeout
+  'tlon-bib-abstract-fetch-timeout "2.0.0")
+
+(defcustom tlon-bib-abstract-fetch-timeout 30
+  "Seconds each background abstract request may take.
+This is the `curl' --max-time of every request made by
+`tlon-bib-fetch-abstract-async': the Crossref and Google Books lookups and
+the DOI redirect that precedes the Zotra lookup.  Background callers, such
+as the batch driver and captured Ebib operations, use that function."
   :type 'natnum
   :group 'tlon-bib)
 
@@ -290,11 +296,24 @@ When INTERACTIVE-P is non-nil (which the `interactive' spec sets to t),
 `bibtex-mode' buffer, dispatch to `tlon-batch-set-abstracts'
 (background, strategy `non-ai') instead of processing the entry at
 point.  PRESERVE-EXISTING skips existing abstracts without prompting, including
-ones added while fetching."
+ones added while fetching.
+
+Otherwise, when `tlon-ai-batch-fun' is set, the entry belongs to the legacy
+per-entry batch, whose later steps run from timers: look it up in the
+background with `tlon-fetch-and-set-abstract--single-async' and return nil.
+Without it, look the entry up synchronously and return non-nil if an
+abstract was found."
   (interactive (list t))
-  (if (tlon-bib--should-dispatch-to-batch-p interactive-p)
-      (tlon-batch-set-abstracts (buffer-file-name) 'non-ai)
-    (tlon-fetch-and-set-abstract--single preserve-existing)))
+  (cond
+   ((tlon-bib--should-dispatch-to-batch-p interactive-p)
+    (tlon-batch-set-abstracts (buffer-file-name) 'non-ai))
+   (tlon-ai-batch-fun
+    (let ((buffer (current-buffer)))
+      (tlon-fetch-and-set-abstract--single-async
+       preserve-existing
+       (lambda (_status) (tlon-bib--continue-abstract-batch buffer))))
+    nil)
+   (t (tlon-fetch-and-set-abstract--single preserve-existing))))
 
 (defun tlon-bib--should-dispatch-to-batch-p (interactive-p)
   "Return non-nil if the calling command should hand off to the batch driver.
@@ -305,36 +324,93 @@ INTERACTIVE-P must be non-nil for dispatch to be considered."
        (buffer-file-name)))
 
 (defun tlon-fetch-and-set-abstract--single (&optional preserve-existing)
-  "Fetch and set the abstract at point, honoring PRESERVE-EXISTING."
+  "Fetch and set the abstract at point, honoring PRESERVE-EXISTING.
+The lookup waits on the network, so only commands may use it.  Return
+non-nil if an abstract was found."
+  (when-let ((request (tlon-bib--abstract-request-at-point preserve-existing)))
+    (tlon-bib--apply-fetched-abstract
+     request (tlon-bib--fetch-abstract (plist-get request :doi)
+				       (plist-get request :isbn)
+				       (plist-get request :url)))))
+
+(defun tlon-fetch-and-set-abstract--single-async (preserve-existing callback)
+  "Look up the abstract at point in the background and set it.
+PRESERVE-EXISTING is as in `tlon-fetch-and-set-abstract'.  CALLBACK is
+called once with the symbol `found', `missing' (no source had an abstract,
+or the entry may not be changed) or `failed' (a source failed and none had
+an abstract, or the entry changed while fetching).  A failure is reported
+in the echo area."
+  (if-let ((request (tlon-bib--abstract-request-at-point preserve-existing)))
+      (tlon-bib-fetch-abstract-async
+       (plist-get request :doi) (plist-get request :isbn) (plist-get request :url)
+       (lambda (value error)
+	 (funcall callback
+		  (condition-case err
+		      (progn
+			(when (and error (not value))
+			  (signal (car error) (cdr error)))
+			(if (tlon-bib--apply-fetched-abstract request value)
+			    'found
+			  'missing))
+		    (error
+		     (message "Abstract lookup for `%s' failed: %s"
+			      (plist-get request :key) (error-message-string err))
+		     'failed)))))
+    (funcall callback 'missing)))
+
+(defun tlon-bib--abstract-request-at-point (preserve-existing)
+  "Return the abstract lookup request for the entry at point.
+Return nil if `tlon-abstract-may-proceed-p', given PRESERVE-EXISTING, does
+not allow it.  The request is a plist of the entry's :doi, :isbn, :url and
+:key, the :buffer and Ebib :db it was read from, its field :setter and
+:preserve-existing."
   (cl-destructuring-bind (get-field set-field) (tlon-bib--field-accessors)
-    (let ((found nil))
-      (when (tlon-abstract-may-proceed-p preserve-existing)
-	(cl-destructuring-bind (doi isbn url)
-	    (mapcar (lambda (field) (funcall get-field field))
-		    '("doi" "isbn" "url"))
-	  (let ((key (tlon-get-key-at-point))
-                (buffer (current-buffer))
-                (db (and (eq major-mode 'ebib-entry-mode) ebib--cur-db)))
-	    (if-let ((value (tlon-bib--fetch-abstract doi isbn url)))
-		(progn
-		  (with-current-buffer buffer
-                    (when (or (and db (not (eq db ebib--cur-db)))
-                              (not (equal key (tlon-get-key-at-point))))
-                      (user-error "Abstract target entry changed while fetching"))
-                    (if (or (not preserve-existing)
-                            (tlon-abstract-may-proceed-p t))
-                        (progn
-		          (funcall set-field "abstract" (tlon-abstract-cleanup value))
-                          (message "Set abstract of `%s'" key))
-                      (message "Preserved existing abstract of `%s'" key)))
-		  (setq found t))
-	      (message "Could not find abstract for `%s' using non-AI methods" key)))))
-      (when (eq tlon-ai-batch-fun 'tlon-fetch-and-set-abstract)
-	(let ((buf (current-buffer)))
-	  (run-with-idle-timer 0 nil (lambda ()
-				       (with-current-buffer buf
-					 (tlon-ai-batch-continue))))))
-      found)))
+    (when (tlon-abstract-may-proceed-p preserve-existing)
+      (list :doi (funcall get-field "doi")
+	    :isbn (funcall get-field "isbn")
+	    :url (funcall get-field "url")
+	    :key (tlon-get-key-at-point)
+	    :buffer (current-buffer)
+	    :db (and (eq major-mode 'ebib-entry-mode) ebib--cur-db)
+	    :setter set-field
+	    :preserve-existing preserve-existing))))
+
+(defun tlon-bib--apply-fetched-abstract (request value)
+  "Set VALUE as the abstract of the entry described by REQUEST.
+Signal a `user-error' if that entry is no longer at point in its buffer.
+Return non-nil if VALUE is non-nil, even if an abstract added meanwhile
+is preserved."
+  (let ((key (plist-get request :key))
+	(buffer (plist-get request :buffer))
+	(db (plist-get request :db)))
+    (if (not value)
+	(progn
+	  (message "Could not find abstract for `%s' using non-AI methods" key)
+	  nil)
+      (unless (buffer-live-p buffer)
+	(user-error "Abstract target buffer was killed while fetching"))
+      (with-current-buffer buffer
+	(when (or (and db (not (eq db ebib--cur-db)))
+		  (not (equal key (tlon-get-key-at-point))))
+	  (user-error "Abstract target entry changed while fetching"))
+	(if (or (not (plist-get request :preserve-existing))
+		(tlon-abstract-may-proceed-p t))
+	    (progn
+	      (funcall (plist-get request :setter) "abstract"
+		       (tlon-abstract-cleanup value))
+	      (message "Set abstract of `%s'" key))
+	  (message "Preserved existing abstract of `%s'" key)))
+      t)))
+
+(defun tlon-bib--continue-abstract-batch (buffer)
+  "Move to the next entry of BUFFER if the legacy batch runs this command.
+The legacy batch is the one `tlon-ai-batch-continue' drives when
+`tlon-ai-batch-fun' is `tlon-fetch-and-set-abstract'."
+  (when (eq tlon-ai-batch-fun 'tlon-fetch-and-set-abstract)
+    (run-with-idle-timer 0 nil (lambda ()
+				 (when (buffer-live-p buffer)
+				   (with-current-buffer buffer
+				     (tlon-ai-batch-continue)))))))
 
 (defun tlon-bib--fetch-abstract (doi isbn url)
   "Fetch an abstract using the DOI, ISBN or URL, in the standard order."
@@ -351,16 +427,20 @@ nil; other errors remain visible."
   (when-let ((id (or url doi)))
     (message "Trying to find abstract for %s with zotra..." id)
     (let* ((doi (when doi (tlon-fetch-url-from-doi doi))))
-      (if-let ((abstract
-		(catch 'found
-		  (dolist (field (list url (unless (and url doi (string= url doi)) doi)))
-		    (when (and field
-			       (not (string-match-p "\\.pdf$" field)))
-		      (when-let ((abstract
-				  (tlon-bib--zotra-abstract field)))
-			(throw 'found abstract)))))))
+      (if-let ((abstract (tlon-bib--zotra-abstract-from-urls url doi)))
 	  abstract
 	(progn (message "No abstract found.") nil)))))
+
+(defun tlon-bib--zotra-abstract-from-urls (url doi-url)
+  "Return the first Zotra abstract found for URL or DOI-URL, or nil.
+DOI-URL is the address a DOI redirects to.  Links to PDF files are skipped."
+  (catch 'found
+    (dolist (field (list url (unless (and url doi-url (string= url doi-url))
+			       doi-url)))
+      (when (and field
+		 (not (string-match-p "\\.pdf$" field)))
+	(when-let ((abstract (tlon-bib--zotra-abstract field)))
+	  (throw 'found abstract))))))
 
 (defun tlon-bib--zotra-abstract (url)
   "Fetch an abstract from URL, treating an unsupported translator as absent."
@@ -435,6 +515,206 @@ string or nil.  SOURCE-LABEL is used in messages (e.g. \"Crossref\")."
            "Google Books")
           (progn (message "No abstract found.") nil)))))
 
+;;;;; Background abstract lookup
+
+(define-error 'tlon-bib-fetch-error "Abstract source request failed")
+
+(defun tlon-bib-fetch-abstract-async (doi isbn url callback)
+  "Look up an abstract by DOI, ISBN or URL without blocking Emacs.
+Try Crossref with DOI, then Google Books with ISBN, then Zotra with URL
+or the address DOI redirects to, and stop at the first abstract found.
+Each network request runs in a `curl' subprocess limited to
+`tlon-bib-abstract-fetch-timeout' seconds, so timers, process sentinels
+and hooks may call this function.  Zotra itself only queries the local
+translation server, for at most five seconds.
+
+CALLBACK is called once with two arguments: the abstract, or nil, and an
+error condition, or nil.  The error is non-nil only when no abstract was
+found and a source failed: the request failed or timed out, the answer
+could not be read, or Zotra signaled an error other than finding no
+translator.  A source that has no record for the work is not a failure.
+Failures are logged to *Messages* without showing them, and the next
+source is tried."
+  (tlon-bib--abstract-chain
+   (list (lambda (next) (tlon-bib--crossref-abstract-async doi next))
+	 (lambda (next) (tlon-bib--google-books-abstract-async isbn next))
+	 (lambda (next) (tlon-bib--zotra-abstract-async url doi next)))
+   nil callback))
+
+(defun tlon-bib--abstract-chain (steps error callback)
+  "Run STEPS in turn until one finds an abstract, then call CALLBACK.
+Each step is a function of one argument, NEXT, which it calls once with
+the abstract or nil and, if its source failed, an error condition.  ERROR
+is the first failure so far.  CALLBACK receives the abstract and nil, or
+nil and ERROR."
+  (if (null steps)
+      (funcall callback nil error)
+    (let ((done nil))
+      (cl-flet ((next (abstract &optional failure)
+		  (unless done
+		    (setq done t)
+		    (if (tlon-bib--nonblank-string-p abstract)
+			(funcall callback abstract nil)
+		      (tlon-bib--abstract-chain (cdr steps) (or error failure)
+						callback)))))
+	(condition-case err
+	    (funcall (car steps) #'next)
+	  (error
+	   (if done
+	       (signal (car err) (cdr err))
+	     (tlon-bib--log-quietly "Abstract lookup step failed (%s)" (car err))
+	     (next nil err))))))))
+
+(defun tlon-bib--nonblank-string-p (object)
+  "Return non-nil if OBJECT is a string with a non-whitespace character."
+  (and (stringp object) (not (string-empty-p (string-trim object)))))
+
+(defun tlon-bib--log-quietly (format-string &rest args)
+  "Log FORMAT-STRING with ARGS to *Messages* without showing it."
+  (let ((inhibit-message t))
+    (apply #'message format-string args)))
+
+(defun tlon-bib--crossref-abstract-async (doi callback)
+  "Look up the Crossref abstract of DOI and pass it to CALLBACK.
+CALLBACK receives the abstract or nil, and an error condition or nil."
+  (if (not doi)
+      (funcall callback nil nil)
+    (tlon-bib--curl-json-async
+     (format "https://api.crossref.org/works/%s" doi) "Crossref"
+     (lambda (json) (plist-get (plist-get json :message) :abstract))
+     callback)))
+
+(defun tlon-bib--google-books-abstract-async (isbn callback)
+  "Look up the Google Books description of ISBN and pass it to CALLBACK.
+CALLBACK receives the description or nil, and an error condition or nil."
+  (if (not isbn)
+      (funcall callback nil nil)
+    (tlon-bib--curl-json-async
+     (format "https://www.googleapis.com/books/v1/volumes?q=isbn:%s"
+	     (url-hexify-string isbn))
+     "Google Books"
+     (lambda (json)
+       (plist-get (plist-get (car (plist-get json :items)) :volumeInfo)
+		  :description))
+     callback)))
+
+(defun tlon-bib--zotra-abstract-async (url doi callback)
+  "Look up a Zotra abstract for URL or DOI and pass it to CALLBACK.
+The address DOI redirects to is found in the background first.  CALLBACK
+receives the abstract or nil, and an error condition or nil."
+  (cond
+   ((not (or url doi)) (funcall callback nil nil))
+   (doi (tlon-bib--doi-redirect-async
+	 doi (lambda (doi-url) (tlon-bib--zotra-lookup url doi-url callback))))
+   (t (tlon-bib--zotra-lookup url nil callback))))
+
+(defun tlon-bib--zotra-lookup (url doi-url callback)
+  "Pass the Zotra abstract for URL or DOI-URL to CALLBACK.
+CALLBACK receives the abstract or nil, and the error Zotra signaled or nil."
+  (let (abstract failure)
+    (condition-case err
+	(let ((inhibit-message t))
+	  (setq abstract (tlon-bib--zotra-abstract-from-urls url doi-url)))
+      (error
+       (tlon-bib--log-quietly "Zotra abstract lookup failed (%s)" (car err))
+       (setq failure err)))
+    (funcall callback abstract failure)))
+
+(defvar doi-utils-dx-doi-org-url)
+(defun tlon-bib--doi-redirect-async (doi callback)
+  "Pass the address DOI redirects to, or nil, to CALLBACK."
+  (require 'doi-utils)
+  (let ((start (concat doi-utils-dx-doi-org-url doi)))
+    (tlon-bib--curl-async
+     (list "--head" "--location" "--output" null-device
+	   "--write-out" "%{url_effective}" start)
+     "DOI redirect"
+     (lambda (output)
+       (let ((final (string-trim output)))
+	 (unless (or (string-empty-p final) (string= final start))
+	   final)))
+     (lambda (final-url _error) (funcall callback final-url)))))
+
+(defun tlon-bib--curl-json-async (url label extract callback)
+  "Request URL in the background and pass part of its JSON to CALLBACK.
+LABEL names the source in log messages.  EXTRACT is called with the
+answer parsed as a plist whose arrays are lists, and its value is the
+first argument of CALLBACK.  A 404 answer gives nil; any other answer
+outside 2xx, or JSON that cannot be read, gives nil and an error
+condition as the second argument."
+  (tlon-bib--curl-async
+   (list "--write-out" "\n%{http_code}" url) label
+   (lambda (output) (tlon-bib--json-response output label extract))
+   callback))
+
+(defun tlon-bib--json-response (output label extract)
+  "Return EXTRACT applied to the JSON body in curl OUTPUT.
+OUTPUT ends with a newline and the HTTP status.  Return nil for status
+404 and signal `tlon-bib-fetch-error', citing LABEL, for any other status
+outside 2xx."
+  (let* ((end (string-match "\n\\([0-9]+\\)\\'" output))
+	 (status (and end (string-to-number (match-string 1 output)))))
+    (cond
+     ((and status (<= 200 status 299))
+      (funcall extract (json-parse-string (substring output 0 end)
+					  :object-type 'plist
+					  :array-type 'list
+					  :null-object nil
+					  :false-object nil)))
+     ((eql status 404) nil)
+     (t (signal 'tlon-bib-fetch-error (list label status))))))
+
+(defun tlon-bib--curl-async (args label extract callback)
+  "Run `curl' with ARGS in the background, then call CALLBACK.
+ARGS follow options that silence curl, turn off URL globbing and limit
+the request to `tlon-bib-abstract-fetch-timeout' seconds.  LABEL names the
+request in log messages.  When curl succeeds, EXTRACT is called with its
+output decoded as UTF-8, and its value is the first argument of CALLBACK.
+The second argument is nil, or an error condition when curl could not
+run or failed, or EXTRACT signaled; the first is then nil.  Failures are
+logged to *Messages* without showing them."
+  (let ((buffer (generate-new-buffer " *tlon-bib-curl*" t))
+	(default-directory temporary-file-directory))
+    (with-current-buffer buffer (set-buffer-multibyte nil))
+    (condition-case err
+	(make-process
+	 :name "tlon-bib-curl"
+	 :buffer buffer
+	 :command (append (list "curl" "--disable" "--silent" "--globoff"
+				"--max-time"
+				(number-to-string tlon-bib-abstract-fetch-timeout))
+			  args)
+	 :coding 'binary
+	 :connection-type 'pipe
+	 :noquery t
+	 :sentinel (lambda (process _event)
+		     (tlon-bib--curl-sentinel process label extract callback)))
+      (error
+       (kill-buffer buffer)
+       (tlon-bib--log-quietly "%s request could not start (%s)" label (car err))
+       (funcall callback nil err)))))
+
+(defun tlon-bib--curl-sentinel (process label extract callback)
+  "Pass the result of the finished curl PROCESS to CALLBACK.
+LABEL, EXTRACT and CALLBACK are as in `tlon-bib--curl-async'."
+  (when (memq (process-status process) '(exit signal))
+    (let ((buffer (process-buffer process))
+	  (status (process-exit-status process))
+	  value failure)
+      (unwind-protect
+	  (condition-case err
+	      (if (and (eq (process-status process) 'exit) (zerop status))
+		  (setq value (funcall extract
+				       (decode-coding-string
+					(with-current-buffer buffer (buffer-string))
+					'utf-8)))
+		(signal 'tlon-bib-fetch-error (list label "curl exit" status)))
+	    (error
+	     (tlon-bib--log-quietly "%s request failed: %S" label err)
+	     (setq failure err)))
+	(when (buffer-live-p buffer) (kill-buffer buffer)))
+      (funcall callback value failure))))
+
 (defun tlon-abstract-may-proceed-p (&optional preserve-existing)
   "Return t iff abstract processing may proceed.
 PRESERVE-EXISTING refuses to replace a nonempty abstract without prompting."
@@ -507,9 +787,9 @@ Keys: `:non-ai-set', `:non-ai-fail', `:ai-queued'.")
   "Strategy of the current batch: one of `non-ai', `ai', or `both'.")
 
 (defvar tlon-batch-abstract--generation 0
-  "Monotonically increasing counter tagging each AI request.
-When the watchdog fires, the counter is incremented so that stale callbacks
-are silently dropped.")
+  "Monotonically increasing counter tagging each request of a batch.
+Each batch run and each watchdog timeout increments it, so that callbacks
+of requests made before then are silently dropped.")
 
 (defvar tlon-batch-abstract--watchdog-timer nil
   "Timer object for the current watchdog, or nil when no request is in flight.")
@@ -558,7 +838,6 @@ advance to the next entry when a gptel request stalls past
 (declare-function tlon-make-gptel-request "tlon-ai")
 (declare-function tlon-ai-summarize-set-bibtex-abstract "tlon-ai")
 (declare-function bibtex-set-field "bibtex")
-(defvar url-retrieve-timeout)
 (defvar tlon-ai-get-abstract-prompts)
 (defvar tlon-ai-summarization-model)
 (defvar tlon-ai-batch-fun)
@@ -810,7 +1089,7 @@ in buffer order are excluded."
       (nreverse queue))))
 
 (defun tlon-batch-abstract--non-ai-step (continuation)
-  "Process one non-AI entry, then schedule the next via idle timer.
+  "Look up one non-AI entry, then schedule the next after its answer.
 CONTINUATION is called with no arguments when the queue is empty."
   (cond
    ((not tlon-batch-abstract--active-p) nil)
@@ -826,56 +1105,99 @@ CONTINUATION is called with no arguments when the queue is empty."
    (t
     (let* ((key (pop tlon-batch-abstract--non-ai-queue))
 	   (num (- tlon-batch-abstract--non-ai-total
-		   (length tlon-batch-abstract--non-ai-queue))))
+		   (length tlon-batch-abstract--non-ai-queue)))
+	   (advance (tlon-batch-abstract--make-step-advance
+		     #'tlon-batch-abstract--non-ai-step continuation)))
       (condition-case err
-	  (tlon-batch-abstract--non-ai-process-key key num)
+	  (tlon-batch-abstract--non-ai-process-key key num advance)
 	(error
 	 (tlon-batch-abstract--log
 	  "[non-AI %d/%d] Error for %s: %S"
-	  num tlon-batch-abstract--non-ai-total key err)))
-      (tlon-batch-abstract--save-work-buffer)
-      (run-with-timer 0.2 nil
-		      #'tlon-batch-abstract--non-ai-step
-		      continuation)))))
+	  num tlon-batch-abstract--non-ai-total key err)
+	 (funcall advance)))))))
 
-(defun tlon-batch-abstract--non-ai-process-key (key num)
-  "Run the non-AI lookup for KEY (entry NUM) inside the work buffer."
+(defun tlon-batch-abstract--non-ai-process-key (key num advance)
+  "Look up KEY (entry NUM) in the background, record the answer, then ADVANCE.
+An answer that arrives after the batch was stopped or restarted is
+ignored, and ADVANCE is then not called."
+  (let ((ids (tlon-batch-abstract--entry-ids key)))
+    (if (not ids)
+	(progn
+	  (tlon-batch-abstract--log
+	   "[non-AI %d/%d] Key not found: %s"
+	   num tlon-batch-abstract--non-ai-total key)
+	  (funcall advance))
+      (tlon-batch-abstract--fetch
+       ids
+       (lambda (value error)
+	 (condition-case err
+	     (tlon-batch-abstract--non-ai-record key num value error)
+	   (error
+	    (tlon-batch-abstract--log
+	     "[non-AI %d/%d] Error for %s: %S"
+	     num tlon-batch-abstract--non-ai-total key err)))
+	 (funcall advance))))))
+
+(defun tlon-batch-abstract--entry-ids (key)
+  "Return the DOI, ISBN and URL of KEY in the work buffer as a list.
+Return nil if KEY is no longer in the work buffer."
+  (tlon-batch-abstract--call-at-entry
+   key (lambda ()
+	 (mapcar (lambda (field)
+		   (ignore-errors (bibtex-extras-get-field field)))
+		 '("doi" "isbn" "url")))))
+
+(defun tlon-batch-abstract--call-at-entry (key function)
+  "Call FUNCTION with point at KEY's entry in the work buffer.
+Return its value, or nil without calling it if KEY is not there."
   (with-current-buffer (tlon-batch-abstract--work-buffer)
     (save-excursion
       (goto-char (point-min))
       (when (bibtex-search-entry key)
-	(tlon-batch-abstract--non-ai-apply-at-point key num)))))
+	(funcall function)))))
 
-(defun tlon-batch-abstract--non-ai-apply-at-point (key num)
-  "With point at KEY's entry, attempt non-AI lookup; log the outcome.
-NUM is the 1-based position in the non-AI pass, used for log messages."
-  (let* ((doi (ignore-errors (bibtex-extras-get-field "doi")))
-	 (isbn (ignore-errors (bibtex-extras-get-field "isbn")))
-	 (url (ignore-errors (bibtex-extras-get-field "url")))
-	 (url-retrieve-timeout tlon-batch-abstract-non-ai-timeout)
-	 (value (shut-up
-		  (or (tlon-fetch-abstract-from-crossref doi)
-		      (tlon-fetch-abstract-from-google-books isbn)
-		      (tlon-fetch-abstract-with-zotra url url)))))
-    (cond
-     (value
-      (shut-up
-	(bibtex-set-field "abstract" (tlon-abstract-cleanup value)))
-      (cl-incf (cl-getf tlon-batch-abstract--counters :non-ai-set))
-      (tlon-batch-abstract--log
-       "[non-AI %d/%d] Set %s" num tlon-batch-abstract--non-ai-total key))
-     ((and (eq tlon-batch-abstract--strategy 'both)
-	   (ignore-errors (ebib-extras-get-text-file)))
-      (push key tlon-batch-abstract--queue)
-      (cl-incf (cl-getf tlon-batch-abstract--counters :ai-queued))
-      (tlon-batch-abstract--log
-       "[non-AI %d/%d] Queue for AI: %s"
-       num tlon-batch-abstract--non-ai-total key))
-     (t
-      (cl-incf (cl-getf tlon-batch-abstract--counters :non-ai-fail))
-      (tlon-batch-abstract--log
-       "[non-AI %d/%d] No match: %s"
-       num tlon-batch-abstract--non-ai-total key)))))
+(defun tlon-batch-abstract--fetch (ids callback)
+  "Look up an abstract for IDS, a list of DOI, ISBN and URL, in the background.
+Call CALLBACK with the abstract and error that
+`tlon-bib-fetch-abstract-async' reports, but only if the batch that
+started the lookup is still running."
+  (let ((generation tlon-batch-abstract--generation))
+    (tlon-bib-fetch-abstract-async
+     (nth 0 ids) (nth 1 ids) (nth 2 ids)
+     (lambda (value error)
+       (when (tlon-batch-abstract--current-p generation)
+	 (funcall callback value error))))))
+
+(defun tlon-batch-abstract--current-p (generation)
+  "Return non-nil if a batch is running and GENERATION is still current."
+  (and tlon-batch-abstract--active-p
+       (= generation tlon-batch-abstract--generation)))
+
+(defun tlon-batch-abstract--non-ai-record (key num value error)
+  "Record the non-AI answer for KEY (entry NUM) and log the outcome.
+VALUE is the abstract found, or nil.  ERROR is the failure reported when
+no abstract was found, or nil."
+  (cond
+   (value
+    (tlon-batch-abstract--set-abstract-in-work-buffer
+     key (tlon-abstract-cleanup value))
+    (cl-incf (cl-getf tlon-batch-abstract--counters :non-ai-set))
+    (tlon-batch-abstract--log
+     "[non-AI %d/%d] Set %s" num tlon-batch-abstract--non-ai-total key))
+   ((and (eq tlon-batch-abstract--strategy 'both)
+	 (tlon-batch-abstract--call-at-entry
+	  key (lambda () (ignore-errors (ebib-extras-get-text-file)))))
+    (push key tlon-batch-abstract--queue)
+    (cl-incf (cl-getf tlon-batch-abstract--counters :ai-queued))
+    (tlon-batch-abstract--log
+     "[non-AI %d/%d] Queue for AI: %s"
+     num tlon-batch-abstract--non-ai-total key))
+   (t
+    (cl-incf (cl-getf tlon-batch-abstract--counters :non-ai-fail))
+    (tlon-batch-abstract--log
+     "[non-AI %d/%d] No match: %s%s"
+     num tlon-batch-abstract--non-ai-total key
+     (if error (format " (lookup failed: %s)" (car error)) "")))))
 
 (defun tlon-batch-abstract--finish-non-ai-only ()
   "Finish after a non-AI-only strategy completes."
@@ -887,9 +1209,9 @@ NUM is the 1-based position in the non-AI pass, used for log messages."
 
 (defun tlon-batch-abstract--both-step (continuation)
   "Process one entry for the interleaved non-AI + AI strategy.
-For each entry we synchronously try non-AI sources.  If that fails and
-the entry has a linked text file, fire an AI request whose callback
-advances to the next entry.  Otherwise, advance via a short timer.
+For each entry we try non-AI sources in the background.  If they find
+nothing and the entry has a linked text file, fire an AI request whose
+callback advances to the next entry.  Otherwise, advance via a short timer.
 CONTINUATION is called with no arguments once the queue is empty."
   (cond
    ((not tlon-batch-abstract--active-p) nil)
@@ -906,20 +1228,26 @@ CONTINUATION is called with no arguments once the queue is empty."
 (defun tlon-batch-abstract--both-process-key (key num continuation)
   "Handle KEY (entry NUM) in the interleaved strategy.
 CONTINUATION is passed on to the next `tlon-batch-abstract--both-step'
-after this entry finishes (synchronously for non-AI, via callback for
-AI)."
+after this entry finishes, from the callback of its non-AI lookup or of
+its AI request.  An answer that arrives after the batch was stopped or
+restarted is ignored."
   (let ((advance (tlon-batch-abstract--make-advance continuation)))
     (condition-case err
-	(with-current-buffer (tlon-batch-abstract--work-buffer)
-	  (save-excursion
-	    (goto-char (point-min))
-	    (if (not (bibtex-search-entry key))
-		(progn
+	(if-let ((ids (tlon-batch-abstract--entry-ids key)))
+	    (tlon-batch-abstract--fetch
+	     ids
+	     (lambda (value _error)
+	       (condition-case err
+		   (tlon-batch-abstract--both-handle-lookup key num value advance)
+		 (error
 		  (tlon-batch-abstract--log
-		   "[%d/%d] Key not found: %s"
-		   num tlon-batch-abstract--non-ai-total key)
-		  (funcall advance))
-	      (tlon-batch-abstract--both-try-at-point key num advance))))
+		   "[%d/%d] Error for %s: %S"
+		   num tlon-batch-abstract--non-ai-total key err)
+		  (funcall advance)))))
+	  (tlon-batch-abstract--log
+	   "[%d/%d] Key not found: %s"
+	   num tlon-batch-abstract--non-ai-total key)
+	  (funcall advance))
       (error
        (tlon-batch-abstract--log
 	"[%d/%d] Error for %s: %S"
@@ -927,44 +1255,47 @@ AI)."
        (funcall advance)))))
 
 (defun tlon-batch-abstract--make-advance (continuation)
-  "Return a zero-arg function that saves and schedules the next both-step.
+  "Return a function that saves and schedules the next both-step.
 CONTINUATION is forwarded to `tlon-batch-abstract--both-step'."
-  (lambda ()
-    (tlon-batch-abstract--save-work-buffer)
-    (run-with-timer 0.2 nil #'tlon-batch-abstract--both-step continuation)))
+  (tlon-batch-abstract--make-step-advance #'tlon-batch-abstract--both-step
+					  continuation))
 
-(defun tlon-batch-abstract--both-try-at-point (key num advance)
-  "With point at KEY's entry, try non-AI; fall back to AI; then ADVANCE.
-NUM is the 1-based position for log messages.  Each non-AI source is
-wrapped in `ignore-errors' so that a transient failure in one method
-does not abort the entry and prevent the AI fallback."
-  (let* ((doi (ignore-errors (bibtex-extras-get-field "doi")))
-	 (isbn (ignore-errors (bibtex-extras-get-field "isbn")))
-	 (url (ignore-errors (bibtex-extras-get-field "url")))
-	 (url-retrieve-timeout tlon-batch-abstract-non-ai-timeout)
-	 (text-file (ignore-errors (ebib-extras-get-text-file)))
-	 (value (shut-up
-		  (or (ignore-errors (tlon-fetch-abstract-from-crossref doi))
-		      (ignore-errors (tlon-fetch-abstract-from-google-books isbn))
-		      (ignore-errors (tlon-fetch-abstract-with-zotra url url))))))
-    (cond
-     (value
-      (shut-up
-	(bibtex-set-field "abstract" (tlon-abstract-cleanup value)))
-      (cl-incf (cl-getf tlon-batch-abstract--counters :non-ai-set))
-      (tlon-batch-abstract--log
-       "[%d/%d] Set (non-AI) %s"
-       num tlon-batch-abstract--non-ai-total key)
-      (funcall advance))
-     ((and text-file
-	   (not (tlon-batch-abstract--file-too-large-p text-file)))
-      (tlon-batch-abstract--both-fire-ai key num text-file advance))
-     (t
-      (cl-incf (cl-getf tlon-batch-abstract--counters :non-ai-fail))
-      (tlon-batch-abstract--log
-       "[%d/%d] No match: %s"
-       num tlon-batch-abstract--non-ai-total key)
-      (funcall advance)))))
+(defun tlon-batch-abstract--make-step-advance (step continuation)
+  "Return a function that saves and schedules STEP with CONTINUATION.
+The function takes no arguments and acts only the first time it is called."
+  (let ((called nil))
+    (lambda ()
+      (unless called
+	(setq called t)
+	(tlon-batch-abstract--save-work-buffer)
+	(run-with-timer 0.2 nil step continuation)))))
+
+(defun tlon-batch-abstract--both-handle-lookup (key num value advance)
+  "Set VALUE as KEY's abstract or fall back to AI, then ADVANCE.
+VALUE is the abstract the non-AI sources found, or nil; a failed source
+counts as finding nothing, so that the AI fallback still runs.  NUM is the
+1-based position for log messages."
+  (if value
+      (progn
+	(tlon-batch-abstract--set-abstract-in-work-buffer
+	 key (tlon-abstract-cleanup value))
+	(cl-incf (cl-getf tlon-batch-abstract--counters :non-ai-set))
+	(tlon-batch-abstract--log
+	 "[%d/%d] Set (non-AI) %s"
+	 num tlon-batch-abstract--non-ai-total key)
+	(funcall advance))
+    (let ((text-file (tlon-batch-abstract--call-at-entry
+		      key (lambda () (ignore-errors (ebib-extras-get-text-file))))))
+      (if (and text-file
+	       (not (tlon-batch-abstract--file-too-large-p text-file)))
+	  (tlon-batch-abstract--call-at-entry
+	   key (lambda ()
+		 (tlon-batch-abstract--both-fire-ai key num text-file advance)))
+	(cl-incf (cl-getf tlon-batch-abstract--counters :non-ai-fail))
+	(tlon-batch-abstract--log
+	 "[%d/%d] No match: %s"
+	 num tlon-batch-abstract--non-ai-total key)
+	(funcall advance)))))
 
 (defun tlon-batch-abstract--both-fire-ai (key num text-file advance)
   "Fire an async AI request for KEY using TEXT-FILE; ADVANCE on callback.
@@ -1285,8 +1616,8 @@ HTTP-STATUS and INFO provide error details."
 Neutralizes `tlon-ai-batch-fun' so that callbacks of the legacy
 per-entry iteration path (`tlon-ai-batch-continue') cannot restart
 themselves while the background driver runs."
+  (cl-incf tlon-batch-abstract--generation)
   (setq tlon-batch-abstract--active-p t
-	tlon-batch-abstract--generation 0
 	tlon-batch-abstract--consecutive-errors 0
 	tlon-batch-abstract--backoff-delay 1
 	tlon-batch-abstract--retry-key nil)
