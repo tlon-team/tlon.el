@@ -2202,8 +2202,8 @@ If nil, use the language of FILE's repo."
   "Perform the actual replacement of BibTeX keys with CSL-defined citations.
 By default, export citations in \"short\" or \"long\" format depending on what
 the tag specified. If AUDIO is non-nil, export all citations in \"audio\" format
-instead, citing a work's translation into LANGUAGE even if it is unpublished.
-LANGUAGE is the two-letter code of the language the citations are rendered in."
+instead. LANGUAGE is the two-letter code of the language the citations are
+rendered in."
   (let ((pattern (tlon-md-get-tag-pattern "Cite"))
 	keys)
     (save-excursion
@@ -2211,7 +2211,7 @@ LANGUAGE is the two-letter code of the language the citations are rendered in."
       (while (re-search-forward pattern nil t)
 	(push (match-string-no-properties 3) keys))
       (when keys
-	(let ((citations (tlon-bib-get-citations (delete-dups (nreverse keys)) language audio)))
+	(let ((citations (tlon-bib-get-citations (delete-dups (nreverse keys)) language)))
 	  (goto-char (point-min))
 	  (while (re-search-forward pattern nil t)
 	    (let* ((key (match-string-no-properties 3))
@@ -2221,16 +2221,13 @@ LANGUAGE is the two-letter code of the language the citations are rendered in."
 			    (if short-p "short" "long"))))
 	      (replace-match (gethash style (gethash key citations)) t t))))))))
 
-(defun tlon-bib-get-citations (keys language &optional any-translation)
+(defun tlon-bib-get-citations (keys language)
   "Return the citations of KEYS as rendered on a page in LANGUAGE.
 The value is a hash table from each key to a hash table from each citation
 style (\"long\", \"short\", \"long-audio\", \"short-audio\") to its text.
 The citations are rendered by `uqbar-tools citations' with the site's own code,
-from the local bib files, so no build of the site is needed. Like the site, it
-cites a work's translation into LANGUAGE instead of the work once the
-translation is published; if ANY-TRANSLATION is non-nil, also before (useful
-for audio, where a citation links to nothing). Signal a `user-error' if it
-fails, for example because a key is in no bib file."
+from the local bib files, so no build of the site is needed. Signal a
+`user-error' if it fails, for example because a key is in no bib file."
   (unless (file-executable-p tlon-bib-uqbar-tools)
     (user-error "`uqbar-tools' not found at %s; set `tlon-bib-uqbar-tools'"
 		tlon-bib-uqbar-tools))
@@ -2240,8 +2237,7 @@ fails, for example because a key is in no bib file."
 	(with-temp-buffer
 	  (let ((exit-code (apply #'call-process tlon-bib-uqbar-tools nil
 				  (list (current-buffer) stderr-file) nil
-				  "citations" "--lang" language
-				  (append (when any-translation '("--any-translation")) keys))))
+				  "citations" "--lang" language keys)))
 	    (unless (eql exit-code 0)
 	      (user-error "Could not render citations: %s"
 			  (string-trim (with-temp-buffer

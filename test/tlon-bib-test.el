@@ -287,8 +287,7 @@ uses. If CALLS is a cons cell, push each call's arguments onto its car."
 	(insert "A <Cite bibKey=\"Smith2023\" />. B <Cite bibKey=\"Smith2023\" short />.")
 	(tlon-bib-do-replace-keys-with-citations 'audio "es")
 	(should (equal (buffer-string) "A Smith, ‘T’. B ‘T’."))
-	(should (= (length (car calls)) 1))
-	(should (member "--any-translation" (car (car calls))))))))
+	(should (= (length (car calls)) 1))))))
 
 (provide 'tlon-bib-test)
 ;;; tlon-bib-test.el ends here
