@@ -2946,19 +2946,20 @@ for context)."
 
 (defun tlon-tts-define-payload-parts (string before-text after-text previous-chunk-id next-chunk-id use-context)
   "Define the payload parts for ElevenLabs API request.
-STRING is the text to be converted to speech. BEFORE-TEXT, AFTER-TEXT,
-PREVIOUS-CHUNK-ID, NEXT-CHUNK-ID, and stitch_audio are only included if
-USE-CONTEXT is non-nil."
+STRING is the text to be converted to speech. BEFORE-TEXT and AFTER-TEXT, the
+text of the neighbouring chunks, and PREVIOUS-CHUNK-ID and NEXT-CHUNK-ID, their
+request IDs, are only included if USE-CONTEXT is non-nil. They go in the API's
+`previous_text', `next_text', `previous_request_ids' and `next_request_ids';
+ElevenLabs ignores a text when it gets the corresponding request ID."
   `(("text" . ,string)
     ("model_id" . ,tlon-elevenlabs-model)
-    ,@(when (and use-context before-text) `(("before_text" . ,before-text)))
-    ,@(when (and use-context after-text) `(("after_text" . ,after-text)))
+    ,@(when (and use-context before-text) `(("previous_text" . ,before-text)))
+    ,@(when (and use-context after-text) `(("next_text" . ,after-text)))
     ,@(when (and use-context previous-chunk-id) `(("previous_request_ids" . (,previous-chunk-id))))
     ,@(when (and use-context next-chunk-id) `(("next_request_ids" . (,next-chunk-id))))
     ,@(let ((locs (and tlon-elevenlabs-attach-dictionaries
                        (tlon-tts-elevenlabs-get-locators-for-language))))
-        (when locs `(("pronunciation_dictionary_locators" . ,locs))))
-    ("stitch_audio" . ,(if use-context t nil))))
+        (when locs `(("pronunciation_dictionary_locators" . ,locs))))))
 
 (defun tlon-tts-elevenlabs-get-locators-for-language (&optional lang)
   "Return up to three ElevenLabs dictionary locators for LANG.

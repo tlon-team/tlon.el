@@ -224,5 +224,28 @@
   (should (equal (tlon-tts-resolve-elevenlabs-voice "y3uxYtdWYpmzg8Wwx2k3") "y3uxYtdWYpmzg8Wwx2k3"))
   (should-error (tlon-tts-resolve-elevenlabs-voice "Nobody") :type 'user-error))
 
+;;;; tlon-tts-define-payload-parts
+
+(ert-deftest tlon-tts-define-payload-parts-uses-documented-context-names ()
+  "Neighbouring text and request IDs go in the parameters ElevenLabs documents."
+  (let* ((tlon-elevenlabs-attach-dictionaries nil)
+	 (tlon-elevenlabs-model "eleven_multilingual_v2")
+	 (parts (tlon-tts-define-payload-parts "B" "A" "C" "id-a" "id-c" t)))
+    (should (equal (alist-get "previous_text" parts nil nil #'equal) "A"))
+    (should (equal (alist-get "next_text" parts nil nil #'equal) "C"))
+    (should (equal (alist-get "previous_request_ids" parts nil nil #'equal) '("id-a")))
+    (should (equal (alist-get "next_request_ids" parts nil nil #'equal) '("id-c")))
+    (dolist (undocumented '("before_text" "after_text" "stitch_audio"))
+      (should-not (assoc undocumented parts)))
+    (should (equal (json-read-from-string (json-encode parts))
+		   '((text . "B") (model_id . "eleven_multilingual_v2") (previous_text . "A")
+		     (next_text . "C") (previous_request_ids . ["id-a"]) (next_request_ids . ["id-c"]))))))
+
+(ert-deftest tlon-tts-define-payload-parts-without-context ()
+  "Without context, only the text and model are sent."
+  (let ((tlon-elevenlabs-attach-dictionaries nil))
+    (should (equal (mapcar #'car (tlon-tts-define-payload-parts "B" "A" "C" "id-a" "id-c" nil))
+		   '("text" "model_id")))))
+
 (provide 'tlon-tts-test)
 ;;; tlon-tts-test.el ends here
