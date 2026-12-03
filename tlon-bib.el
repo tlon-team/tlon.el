@@ -96,6 +96,7 @@ callback) and advances to the next entry."
 (defcustom tlon-bib-uqbar-tools
   (file-name-concat paths-dir-tlon-repos "uqbar-tools" "uqbar-tools")
   "The `uqbar-tools' executable, which renders citations as the site does.
+TTS staging also uses it to spell out numbers.
 See the `citations' command in the uqbar-tools README."
   :type 'file
   :group 'tlon-bib)
@@ -2228,18 +2229,25 @@ style (\"long\", \"short\", \"long-audio\", \"short-audio\") to its text.
 The citations are rendered by `uqbar-tools citations' with the site's own code,
 from the local bib files, so no build of the site is needed. Signal a
 `user-error' if it fails, for example because a key is in no bib file."
+  (message "Rendering %d citation(s)..." (length keys))
+  (tlon-bib-call-uqbar-tools "Could not render citations"
+			     "citations" "--lang" language keys))
+
+(defun tlon-bib-call-uqbar-tools (failure &rest args)
+  "Run `uqbar-tools' with ARGS and return its output, parsed as JSON.
+ARGS are strings or lists of strings. Signal a `user-error' beginning with
+FAILURE, followed by what the command printed to stderr, if it fails."
   (unless (file-executable-p tlon-bib-uqbar-tools)
     (user-error "`uqbar-tools' not found at %s; set `tlon-bib-uqbar-tools'"
 		tlon-bib-uqbar-tools))
-  (message "Rendering %d citation(s)..." (length keys))
-  (let ((stderr-file (make-temp-file "tlon-bib-citations-stderr")))
+  (let ((stderr-file (make-temp-file "tlon-bib-uqbar-tools-stderr")))
     (unwind-protect
 	(with-temp-buffer
 	  (let ((exit-code (apply #'call-process tlon-bib-uqbar-tools nil
 				  (list (current-buffer) stderr-file) nil
-				  "citations" "--lang" language keys)))
+				  (flatten-list args))))
 	    (unless (eql exit-code 0)
-	      (user-error "Could not render citations: %s"
+	      (user-error "%s: %s" failure
 			  (string-trim (with-temp-buffer
 					 (insert-file-contents stderr-file)
 					 (buffer-string)))))
