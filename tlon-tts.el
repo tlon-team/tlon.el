@@ -1482,6 +1482,98 @@ SOURCE, LANGUAGE, ENGINE, AUDIO, VOICE and LOCALE are the values to set."
     ;; (tlon-tts-escape-xml-special-characters)
     (tlon-tts-generate-report)))
 
+;;;;; Manifest
+
+;; A manifest is the staged content as an outside program needs it to narrate
+;; it: each chunk's text exactly as `tlon-tts-generate-audio' would send it,
+;; with its voice, and the settings that shape the audio. `uqbar-tools audio'
+;; reads it.
+
+(defun tlon-tts-resolve-elevenlabs-voice (voice)
+  "Return the ID of the ElevenLabs VOICE, given as an ID or a name."
+  (or (car (member voice (mapcar (lambda (v) (plist-get v :id)) tlon-elevenlabs-voices)))
+      (tlon-lookup tlon-elevenlabs-voices :id :name voice)
+      (user-error "No ElevenLabs voice with ID or name `%s' in `tlon-elevenlabs-voices'" voice)))
+
+(defun tlon-tts-manifest ()
+  "Return the manifest of the current staging buffer, as an alist."
+  (unless (tlon-tts-staging-buffer-p)
+    (user-error "Not in a staging buffer"))
+  (unless (string= tlon-tts-engine "ElevenLabs")
+    (user-error "Manifests are only for ElevenLabs, not %s" tlon-tts-engine))
+  (tlon-tts-ensure-chunks-ready)
+  (let* ((chunks (mapcar (lambda (chunk)
+			   `((number . ,(nth tlon-tts-chunk-index-chunk-number chunk))
+			     (voice . ,(or (cdr (nth tlon-tts-chunk-index-voice-params chunk))
+					   tlon-tts-voice))
+			     (text . ,(tlon-tts--get-processed-text-from-markers
+				       (nth tlon-tts-chunk-index-begin-marker chunk)
+				       (nth tlon-tts-chunk-index-end-marker chunk)))))
+			 tlon-tts-chunks))
+	 (voice-ids (delete-dups (mapcar (lambda (c) (alist-get 'voice c)) chunks)))
+	 (voice-settings-params '(:stability :similarity_boost :style :use_speaker_boost :speed)))
+    `((source . ,tlon-tts-source)
+      (language . ,tlon-tts-language)
+      (engine . ,tlon-tts-engine)
+      (model . ,tlon-elevenlabs-model)
+      (output_format . ,(car tlon-tts-audio))
+      (extension . ,(cdr tlon-tts-audio))
+      (paragraph_break . ,tlon-tts-paragraph-break-duration)
+      (normalize . ,(if tlon-tts-normalize-audio t :json-false))
+      (loudness_target . ,tlon-tts-loudness-target)
+      (sample_rate . ,tlon-tts-sample-rate)
+      (bitrate . ,tlon-tts-audio-bitrate)
+      (dictionary_locators . ,(vconcat (when tlon-elevenlabs-attach-dictionaries
+					 (tlon-tts-elevenlabs-get-locators-for-language))))
+      (voices . ,(mapcar (lambda (id)
+			   (let ((voice (cl-find id tlon-elevenlabs-voices
+						 :key (lambda (v) (plist-get v :id)) :test #'equal)))
+			     (cons (intern id)
+				   `((name . ,(plist-get voice :name))
+				     (settings . ,(or (tlon-tts-build-voice-settings voice voice-settings-params)
+						      (make-hash-table)))))))
+			 voice-ids))
+      (chunks . ,(vconcat chunks)))))
+
+(defun tlon-tts-stage-to-manifest (file language voice manifest)
+  "Stage FILE in LANGUAGE with VOICE and write its manifest to MANIFEST.
+VOICE is an ElevenLabs voice ID or name. Nothing prompts and the window layout
+is left as it was, so this can run from `emacsclient'. The staging buffer is
+killed afterwards, as are the report buffer and FILE's buffer if they were not
+open before. The report of issues worth addressing is included in the manifest.
+Return MANIFEST."
+  (let* ((file (expand-file-name file))
+	 (voice-id (tlon-tts-resolve-elevenlabs-voice voice))
+	 (file-buffer (find-buffer-visiting file))
+	 (report-buffer (get-buffer tlon-tts-report-buffer-name))
+	 (staging (tlon-tts-get-staging-buffer-name file))
+	 manifest-data)
+    (unwind-protect
+	(progn
+	  (save-window-excursion
+	    (with-current-buffer (find-file-noselect file)
+	      (tlon-tts-stage-content nil file language voice-id)))
+	  (with-current-buffer staging
+	    (setq manifest-data (tlon-tts-manifest)))
+	  (let ((report (get-buffer tlon-tts-report-buffer-name)))
+	    (push (cons 'report (if report
+				    (with-current-buffer report (buffer-substring-no-properties
+								  (point-min) (point-max)))
+				  ""))
+		  manifest-data))
+	  (make-directory (file-name-directory (expand-file-name manifest)) t)
+	  (let ((coding-system-for-write 'utf-8))
+	    (with-temp-file manifest
+	      (insert (json-encode manifest-data)))))
+      (when (get-buffer staging) (kill-buffer staging))
+      (unless report-buffer
+	(when (get-buffer tlon-tts-report-buffer-name)
+	  (kill-buffer tlon-tts-report-buffer-name)))
+      (unless file-buffer
+	(when-let ((buffer (find-buffer-visiting file)))
+	  (unless (buffer-modified-p buffer) (kill-buffer buffer)))))
+    manifest))
+
 ;;;;; Narrate
 
 ;;;;;; Buffer

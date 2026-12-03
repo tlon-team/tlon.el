@@ -216,5 +216,13 @@
 			   tlon-tts-chunks)
 		   '("One." "Two.")))))
 
+;;;; tlon-tts-resolve-elevenlabs-voice
+
+(ert-deftest tlon-tts-resolve-elevenlabs-voice-by-name-or-id ()
+  "A voice is found by name or by ID; an unknown one is an error."
+  (should (equal (tlon-tts-resolve-elevenlabs-voice "Hades") "y3uxYtdWYpmzg8Wwx2k3"))
+  (should (equal (tlon-tts-resolve-elevenlabs-voice "y3uxYtdWYpmzg8Wwx2k3") "y3uxYtdWYpmzg8Wwx2k3"))
+  (should-error (tlon-tts-resolve-elevenlabs-voice "Nobody") :type 'user-error))
+
 (provide 'tlon-tts-test)
 ;;; tlon-tts-test.el ends here
