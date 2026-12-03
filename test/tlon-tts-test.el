@@ -190,5 +190,31 @@
   "Return regular form for exponent 20 in Spanish."
   (should (equal "a la 20" (tlon-tts-get-verbal-exponent 20 "es"))))
 
+;;;; tlon-tts-insert-chunk-comments
+
+(defun tlon-tts-test-chunk (begin end number)
+  "Return chunk data from BEGIN to END with NUMBER, as `tlon-tts-break-into-chunks' does."
+  (let ((chunk (make-list 10 nil)))
+    (setf (nth tlon-tts-chunk-index-begin-marker chunk) (copy-marker begin)
+	  (nth tlon-tts-chunk-index-end-marker chunk) (copy-marker end)
+	  (nth tlon-tts-chunk-index-chunk-number chunk) number)
+    chunk))
+
+(ert-deftest tlon-tts-insert-chunk-comments-not-in-chunk-text ()
+  "The chunk comments are in the buffer but not in the text sent for each chunk."
+  (with-temp-buffer
+    (setq-local tlon-tts-staging-buffer-p t)
+    (insert "One.\n\nTwo.\n")
+    (setq-local tlon-tts-chunks (list (tlon-tts-test-chunk 1 7 1) (tlon-tts-test-chunk 7 12 2)))
+    (tlon-tts-insert-chunk-comments)
+    (should (string-match-p "<!-- Chunk 1 -->" (buffer-string)))
+    (should (string-match-p "<!-- Chunk 2 -->" (buffer-string)))
+    (should (equal (mapcar (lambda (chunk)
+			     (tlon-tts--get-processed-text-from-markers
+			      (nth tlon-tts-chunk-index-begin-marker chunk)
+			      (nth tlon-tts-chunk-index-end-marker chunk)))
+			   tlon-tts-chunks)
+		   '("One." "Two.")))))
+
 (provide 'tlon-tts-test)
 ;;; tlon-tts-test.el ends here

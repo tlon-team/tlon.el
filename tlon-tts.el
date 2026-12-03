@@ -4093,7 +4093,10 @@ is populated and the current buffer is the staging buffer."
                 (unless (eq (char-before) ?\n)
                   (insert "\n"))))
             
-            (insert (format "<!-- Chunk %d -->\n" chunk-number))))))))
+            (insert (format "<!-- Chunk %d -->\n" chunk-number))
+            ;; The comment was inserted at the marker, which stays before it:
+            ;; move the chunk's start past it, so it isn't narrated.
+            (set-marker begin-marker (point))))))))
 
 ;;;;; Global
 
