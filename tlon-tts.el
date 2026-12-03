@@ -1345,11 +1345,16 @@ This is used by `tlon-tts-narrate-staged-chunks` for asynchronous processing.")
 (declare-function flycheck-mode "flycheck")
 (declare-function tlon-get-number-of-paragraphs "tlon-counterpart")
 ;;;###autoload
-(defun tlon-tts-stage-content (&optional content file)
+(defun tlon-tts-stage-content (&optional content file language voice)
   "Stage the content to be narrated.
 If CONTENT is nil, read the region if selected, FILE if non-nil, or the file
 visited by the current buffer otherwise. Preserves the relative paragraph
-position of the cursor from the source buffer."
+position of the cursor from the source buffer.
+
+LANGUAGE is the two-letter code of the narration's language, and VOICE the ID
+of its main voice. If LANGUAGE is nil, use the language of FILE's repo, and
+prompt only if there is none; if VOICE is nil, prompt for it. Pass both to stage
+without any prompt, e.g. from `emacsclient'."
   (interactive)
   (let* (;; Store original position only if content is not explicitly provided
          (source-buffer (unless content (current-buffer)))
@@ -1359,14 +1364,16 @@ position of the cursor from the source buffer."
                             (with-current-buffer source-buffer
                               (tlon-get-number-of-paragraphs (point-min) source-point))))
          (file (or file (buffer-file-name)))
-         (content (or content (tlon-tts-get-content nil file))))
+         ;; The metadata (title, author) is read in LANGUAGE too.
+         (content (or content (let ((tlon-tts-language (or language (bound-and-true-p tlon-tts-language))))
+				(tlon-tts-get-content nil file)))))
     (with-current-buffer (get-buffer-create (tlon-tts-get-staging-buffer-name file))
       (let ((inhibit-read-only t)) ; Allow modification even if buffer was read-only
         (erase-buffer)
         (insert content)
         (markdown-mode) ; Set mode early
         (flycheck-mode -1))
-      (tlon-tts-set-file-local-vars file)
+      (tlon-tts-set-file-local-vars file language nil nil voice)
       (tlon-tts-prepare-staging-buffer)
       (tlon-tts-calculate-chunks)
       (tlon-tts-insert-chunk-comments)
