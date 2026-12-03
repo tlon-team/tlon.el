@@ -247,5 +247,38 @@
     (should (equal (mapcar #'car (tlon-tts-define-payload-parts "B" "A" "C" "id-a" "id-c" nil))
 		   '("text" "model_id")))))
 
+;;;; tlon-tts-process-numbered-paragraphs
+
+(ert-deftest tlon-tts-process-numbered-paragraphs-spells-out-numbers ()
+  "Numbers that begin paragraphs or list items are spelled out; others are not."
+  (let (requested)
+    (cl-letf (((symbol-function 'tlon-tts-get-current-language) (lambda () "es"))
+	      ((symbol-function 'tlon-bib-call-uqbar-tools)
+	       (lambda (_failure &rest args)
+		 (setq requested (flatten-list args))
+		 (let ((words (make-hash-table :test #'equal)))
+		   (dolist (pair '(("1" . "uno") ("2" . "dos") ("21" . "veintiuno")))
+		     (puthash (car pair) (cdr pair) words))
+		   words))))
+      (with-temp-buffer
+	(insert "1\\. Primero.\n\nTexto que acaba en el año\n2020. Sigue.\n\n"
+		"21\\. Otro.\n\nUna lista:\n1. Lista\n    1.  Anidada\n   - Viñeta\n2. Lista\n")
+	(tlon-tts-process-numbered-paragraphs)
+	(should (equal (buffer-string)
+		       (concat "Uno. Primero.\n\nTexto que acaba en el año\n2020. Sigue.\n\n"
+			       "Veintiuno. Otro.\n\nUna lista:\nUno. Lista\n    Uno. Anidada\n"
+			       "   - Viñeta\nDos. Lista\n")))
+	(should (equal (sort (cdr (member "es" requested)) #'string<)
+		       '("1" "2" "21")))))))
+
+;;;; tlon-tts-remove-markdown-escapes
+
+(ert-deftest tlon-tts-remove-markdown-escapes-keeps-the-character ()
+  "Backslashes before punctuation are removed; the punctuation stays."
+  (with-temp-buffer
+    (insert "16 \\* 0,2, \\~130, \\_\\_, a\\\\b, C:\\Users")
+    (tlon-tts-remove-markdown-escapes)
+    (should (equal (buffer-string) "16 * 0,2, ~130, __, a\\b, C:\\Users"))))
+
 (provide 'tlon-tts-test)
 ;;; tlon-tts-test.el ends here

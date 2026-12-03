@@ -1466,6 +1466,8 @@ SOURCE, LANGUAGE, ENGINE, AUDIO, VOICE and LOCALE are the values to set."
     (tlon-tts-process-links) ; should probably be before `tlon-tts-strip-inline-formatting'
     (tlon-tts-process-all-abbreviations)
     (tlon-tts-strip-inline-formatting) ; should be before `tlon-tts-process-paragraphs'
+    (tlon-tts-process-numbered-paragraphs) ; should be before `tlon-tts-remove-markdown-escapes', `tlon-tts-process-paragraphs'
+    (tlon-tts-remove-markdown-escapes) ; should be after `tlon-tts-strip-inline-formatting'
     (tlon-tts-process-paragraphs)
     (tlon-tts-process-currencies) ; should be before `tlon-tts-process-numerals'
     (tlon-tts-process-numerals)
@@ -3316,6 +3318,15 @@ The time length of the pause is determined by
   (while (re-search-forward "^---+\n\n" nil t)
     (replace-match (concat (tlon-tts-get-ssml-break tlon-tts-paragraph-break-duration) "\n\n") t t)))
 
+;;;;;; Markdown escapes
+
+(defun tlon-tts-remove-markdown-escapes ()
+  "Remove the backslashes that escape Markdown punctuation, as in `\\*'.
+ElevenLabs reads them as sounds."
+  (goto-char (point-min))
+  (while (re-search-forward "\\\\\\([][!\"#$%&'()*+,./:;<=>?@\\^_`{|}~-]\\)" nil t)
+    (replace-match "\\1" t)))
+
 ;;;;;; Abbreviations
 
 (defun tlon-tts-process-abbreviations (type)
@@ -3958,6 +3969,50 @@ Bizarrely, the TTS engine reads 80000 as \"eight thousand\", at least in Spanish
   (goto-char (point-min))
   (while (re-search-forward "80000" nil t)
     (replace-match (alist-get (tlon-tts-get-current-language) tlon-tts-80000 nil nil #'string=) t t)))
+
+;;;;;;;; Numbered paragraphs
+
+(defconst tlon-tts-numbered-paragraph-pattern
+  "^[ \t]*\\([0-9]+\\)\\\\?\\.[ \t]+"
+  "Pattern of the number that begins a numbered paragraph or list item.
+It matches both `3. ' and `3\\. ', the escaped form that keeps Markdown from
+making a list, and items of nested lists, which are indented.")
+
+(defconst tlon-tts-list-item-pattern
+  "[ \t]*\\([-*+]\\|[0-9]+\\\\?[.)]\\)[ \t]"
+  "Pattern of the beginning of a list item, bulleted or numbered.")
+
+(declare-function tlon-bib-call-uqbar-tools "tlon-bib")
+(defun tlon-tts-process-numbered-paragraphs ()
+  "Spell out the number that begins each numbered paragraph or list item.
+ElevenLabs misreads these numbers, especially in their escaped form `3\\.'.
+As in Markdown, a line of a paragraph that happens to begin with a number other
+than 1, as in a hard-wrapped `by\\n2100. For AI', is not a list item: it is
+left alone. The words come from `uqbar-tools number-words'."
+  (let (matches)
+    (goto-char (point-min))
+    (while (re-search-forward tlon-tts-numbered-paragraph-pattern nil t)
+      (unless (save-excursion
+		(goto-char (match-beginning 0))
+		(and (not (bobp))
+		     (not (string= (match-string 1) "1"))
+		     (progn (forward-line -1)
+			    (looking-at-p "[^ \t\n]"))
+		     (not (looking-at-p tlon-tts-list-item-pattern))))
+	(push (list (match-beginning 1) (match-end 0) (match-string-no-properties 1))
+	      matches)))
+    (when matches
+      (let ((words (tlon-bib-call-uqbar-tools
+		    "Could not spell out the numbers of numbered paragraphs"
+		    "number-words" "--lang" (tlon-tts-get-current-language)
+		    (delete-dups (mapcar #'caddr matches)))))
+	;; `matches' runs from the end of the buffer back, so each replacement
+	;; leaves the positions of those still to make unchanged.
+	(pcase-dolist (`(,begin ,end ,number) matches)
+	  (let ((word (gethash number words)))
+	    (delete-region begin end)
+	    (goto-char begin)
+	    (insert (upcase (substring word 0 1)) (substring word 1) ". ")))))))
 
 ;;;;;; Currencies
 
