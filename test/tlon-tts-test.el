@@ -271,6 +271,21 @@
 	(should (equal (sort (cdr (member "es" requested)) #'string<)
 		       '("1" "2" "21")))))))
 
+;;;; tlon-tts-end-paragraphs-with-period
+
+(ert-deftest tlon-tts-end-paragraphs-with-period-all-kinds ()
+  "Every paragraph, heading and list item ends with a period, once."
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "Sección. Un título\n\nDos estrategias:\n\n- Primera, como Apollo\n"
+	    "- Segunda (de nuevo)\n- Tercera.\n\n¿Una pregunta?\n\n«Una cita»\n\n"
+	    "<break time=\"0.8s\" />\n\nUna voz <voice name=\"x\">aparte</voice>\n")
+    (tlon-tts-end-paragraphs-with-period)
+    (should (equal (buffer-string)
+		   (concat "Sección. Un título.\n\nDos estrategias.\n\n- Primera, como Apollo.\n"
+			   "- Segunda (de nuevo).\n- Tercera.\n\n¿Una pregunta?\n\n«Una cita».\n\n"
+			   "<break time=\"0.8s\" />\n\nUna voz <voice name=\"x\">aparte.</voice>\n")))))
+
 ;;;; tlon-tts-remove-markdown-escapes
 
 (ert-deftest tlon-tts-remove-markdown-escapes-keeps-the-character ()

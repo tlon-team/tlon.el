@@ -1468,6 +1468,7 @@ SOURCE, LANGUAGE, ENGINE, AUDIO, VOICE and LOCALE are the values to set."
     (tlon-tts-strip-inline-formatting) ; should be before `tlon-tts-process-paragraphs'
     (tlon-tts-process-numbered-paragraphs) ; should be before `tlon-tts-remove-markdown-escapes', `tlon-tts-process-paragraphs'
     (tlon-tts-remove-markdown-escapes) ; should be after `tlon-tts-strip-inline-formatting'
+    (tlon-tts-end-paragraphs-with-period) ; should be before `tlon-tts-process-paragraphs'
     (tlon-tts-process-paragraphs)
     (tlon-tts-process-currencies) ; should be before `tlon-tts-process-numerals'
     (tlon-tts-process-numerals)
@@ -3294,6 +3295,42 @@ The time length of the pause is determined by
       (insert (concat "\n" (tlon-tts-get-ssml-break tlon-tts-paragraph-break-duration))))
     (unless (eobp)
       (forward-char))))
+
+(defun tlon-tts-end-paragraphs-with-period ()
+  "End every paragraph with a sentence-ending punctuation mark.
+Each paragraph is narrated on its own, and ElevenLabs does not bring one that
+ends without a period to a close: it trails off. A paragraph that ends in a
+comma, colon or semicolon gets a period instead; one that ends in a word, a
+closing quote or a parenthesis gets a period after it. Headings and list items
+are paragraphs too."
+  (goto-char (point-min))
+  (while (not (eobp))
+    (forward-paragraph)
+    (unless (eobp)
+      (backward-char))
+    (save-excursion
+      (tlon-tts-end-with-period))
+    (unless (eobp)
+      (forward-char))))
+
+(defun tlon-tts-end-with-period ()
+  "End the text before point with a period, unless it ends a sentence already.
+Trailing whitespace, newlines and SSML tags are skipped. Do nothing on a line
+with no text."
+  (skip-chars-backward " \t\n")
+  (let ((bol (line-beginning-position)))
+    (while (and (eq (char-before) ?>)
+		(search-backward "<" bol t))
+      (skip-chars-backward " \t" bol))
+    (unless (bolp)
+      (let ((end (point)))
+	(skip-chars-backward "\"”»’')]" bol)
+	(cond ((memq (char-before) '(?. ?? ?! ?…)))
+	      ((and (= (point) end) (memq (char-before) '(?, ?: ?\;)))
+	       (delete-char -1)
+	       (insert "."))
+	      (t (goto-char end)
+		 (insert ".")))))))
 
 ;;;;;; Tag sections
 
