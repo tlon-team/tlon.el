@@ -7,8 +7,10 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'ert)
 (require 'tlon-bib)
+(require 'tlon-md)
 
 ;;;; tlon-abstract-cleanup
 
@@ -237,6 +239,55 @@
   "Generate an empty key when all fields are empty."
   (let ((key (tlon-generate-autokey "" "" "")))
     (should (stringp key))))
+
+;;;; tlon-bib-get-citations
+
+(defun tlon-bib-test-stub-uqbar-tools (stdout stderr exit-code &optional calls)
+  "Return a `call-process' stub writing STDOUT and STDERR, exiting EXIT-CODE.
+The stub honors the (BUFFER STDERR-FILE) destination form the production code
+uses. If CALLS is a cons cell, push each call's arguments onto its car."
+  (lambda (_program _infile destination _display &rest args)
+    (when calls (push args (car calls)))
+    (with-current-buffer (car destination)
+      (insert stdout))
+    (with-temp-file (cadr destination)
+      (insert stderr))
+    exit-code))
+
+(defconst tlon-bib-test-citations-json
+  "{\"Smith2023\": {\"translation_id\": \"Smith2023Es\", \"long\": \"Smith (2023) [T](u)\",
+ \"short\": \"[T](u)\", \"long-audio\": \"Smith, ‘T’\", \"short-audio\": \"‘T’\"}}"
+  "What `uqbar-tools citations' prints for one key.")
+
+(ert-deftest tlon-bib-get-citations-parses-output ()
+  "The citations come back by key and style; the language and keys are passed on."
+  (let* ((calls (list nil))
+	 (tlon-bib-uqbar-tools (executable-find "true")))
+    (cl-letf (((symbol-function 'call-process)
+	       (tlon-bib-test-stub-uqbar-tools tlon-bib-test-citations-json "" 0 calls)))
+      (let ((citations (tlon-bib-get-citations '("Smith2023") "es")))
+	(should (equal (gethash "long-audio" (gethash "Smith2023" citations)) "Smith, ‘T’"))
+	(should (equal (car (car calls)) '("citations" "--lang" "es" "Smith2023")))))))
+
+(ert-deftest tlon-bib-get-citations-reports-failure ()
+  "A failing run surfaces its stderr in a `user-error'."
+  (let ((tlon-bib-uqbar-tools (executable-find "true")))
+    (cl-letf (((symbol-function 'call-process)
+	       (tlon-bib-test-stub-uqbar-tools "" "Not in db.bib, stable.bib or fluid.bib: Nope2020\n" 1)))
+      (let ((err (should-error (tlon-bib-get-citations '("Nope2020") "es") :type 'user-error)))
+	(should (string-match-p "Nope2020" (cadr err)))))))
+
+(ert-deftest tlon-bib-do-replace-keys-with-citations-audio ()
+  "Each `Cite' tag becomes its long or short audio citation, in one call."
+  (let ((calls (list nil))
+	(tlon-bib-uqbar-tools (executable-find "true")))
+    (cl-letf (((symbol-function 'call-process)
+	       (tlon-bib-test-stub-uqbar-tools tlon-bib-test-citations-json "" 0 calls)))
+      (with-temp-buffer
+	(insert "A <Cite bibKey=\"Smith2023\" />. B <Cite bibKey=\"Smith2023\" short />.")
+	(tlon-bib-do-replace-keys-with-citations 'audio "es")
+	(should (equal (buffer-string) "A Smith, ‘T’. B ‘T’."))
+	(should (= (length (car calls)) 1))))))
 
 (provide 'tlon-bib-test)
 ;;; tlon-bib-test.el ends here

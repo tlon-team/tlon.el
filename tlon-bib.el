@@ -93,6 +93,13 @@ callback) and advances to the next entry."
   :type 'natnum
   :group 'tlon-bib)
 
+(defcustom tlon-bib-uqbar-tools
+  (file-name-concat paths-dir-tlon-repos "uqbar-tools" "uqbar-tools")
+  "The `uqbar-tools' executable, which renders citations as the site does.
+See the `citations' command in the uqbar-tools README."
+  :type 'file
+  :group 'tlon-bib)
+
 (defcustom tlon-batch-abstract-circuit-breaker-threshold 5
   "Consecutive API errors before the circuit breaker trips.
 When tripped, the batch pauses for
@@ -2172,43 +2179,72 @@ Ensures the file is cached by citar if not already."
 	 (entries (citar-cache--bibliography-entries bib)))
     (map-keys entries)))
 
-(defun tlon-bib-replace-keys-with-citations (&optional file audio)
+(defun tlon-bib-replace-keys-with-citations (&optional file audio language)
   "Replace all BibTeX keys in FILE with CSL-defined citations.
 If FILE is nil, use the current buffer.
 
 By default, export citations in \"short\" or \"long\" format depending on what
 the tag specified. If AUDIO is non-nil, export all citations in \"audio\" format
-instead."
+instead.
+
+LANGUAGE is the two-letter code of the language the citations are rendered in.
+If nil, use the language of FILE's repo."
   (interactive)
   (if-let ((file (or file (buffer-file-name))))
       (with-current-buffer (find-file-noselect file)
-	(tlon-bib-do-replace-keys-with-citations audio))
-    (tlon-bib-do-replace-keys-with-citations audio)))
+	(tlon-bib-do-replace-keys-with-citations
+	 audio (or language (tlon-get-language-in-file file 'error))))
+    (tlon-bib-do-replace-keys-with-citations
+     audio (or language (user-error "Buffer visits no file: specify the language")))))
 
 (declare-function tlon-md-get-tag-pattern "tlon-md")
-(declare-function tlon-api-get-citation "tlon-api")
-(defun tlon-bib-do-replace-keys-with-citations (&optional audio)
+(defun tlon-bib-do-replace-keys-with-citations (audio language)
   "Perform the actual replacement of BibTeX keys with CSL-defined citations.
-LIST is a list of cons cells, where the car is the citation style and the cdr is
-the regular expression pattern to match the key.
-
 By default, export citations in \"short\" or \"long\" format depending on what
 the tag specified. If AUDIO is non-nil, export all citations in \"audio\" format
-instead."
-  (save-excursion
-    (goto-char (point-min))
-    (while (re-search-forward (tlon-md-get-tag-pattern "Cite") nil t)
-      (let* ((key (match-string-no-properties 3))
-	     short-p csl)
-	(message "Processing `%s'..." key)
-	(save-match-data
-	  (setq short-p (string-match "short" (match-string-no-properties 6)))
-	  (setq csl (if audio
-			(if short-p 'short-audio 'long-audio)
-		      (if short-p 'short 'long))))
-	(if-let ((citation (tlon-api-get-citation key csl)))
-	    (replace-match citation t)
-	  (user-error "Could not find `%s'" key))))))
+instead. LANGUAGE is the two-letter code of the language the citations are
+rendered in."
+  (let ((pattern (tlon-md-get-tag-pattern "Cite"))
+	keys)
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward pattern nil t)
+	(push (match-string-no-properties 3) keys))
+      (when keys
+	(let ((citations (tlon-bib-get-citations (delete-dups (nreverse keys)) language)))
+	  (goto-char (point-min))
+	  (while (re-search-forward pattern nil t)
+	    (let* ((key (match-string-no-properties 3))
+		   (short-p (string-match-p "short" (or (match-string-no-properties 6) "")))
+		   (style (if audio
+			      (if short-p "short-audio" "long-audio")
+			    (if short-p "short" "long"))))
+	      (replace-match (gethash style (gethash key citations)) t t))))))))
+
+(defun tlon-bib-get-citations (keys language)
+  "Return the citations of KEYS as rendered on a page in LANGUAGE.
+The value is a hash table from each key to a hash table from each citation
+style (\"long\", \"short\", \"long-audio\", \"short-audio\") to its text.
+The citations are rendered by `uqbar-tools citations' with the site's own code,
+from the local bib files, so no build of the site is needed. Signal a
+`user-error' if it fails, for example because a key is in no bib file."
+  (unless (file-executable-p tlon-bib-uqbar-tools)
+    (user-error "`uqbar-tools' not found at %s; set `tlon-bib-uqbar-tools'"
+		tlon-bib-uqbar-tools))
+  (message "Rendering %d citation(s)..." (length keys))
+  (let ((stderr-file (make-temp-file "tlon-bib-citations-stderr")))
+    (unwind-protect
+	(with-temp-buffer
+	  (let ((exit-code (apply #'call-process tlon-bib-uqbar-tools nil
+				  (list (current-buffer) stderr-file) nil
+				  "citations" "--lang" language keys)))
+	    (unless (eql exit-code 0)
+	      (user-error "Could not render citations: %s"
+			  (string-trim (with-temp-buffer
+					 (insert-file-contents stderr-file)
+					 (buffer-string)))))
+	    (json-parse-string (buffer-string))))
+      (delete-file stderr-file))))
 
 (defun tlon-bib-replace-keys-with-citations-in-dir (&optional audio)
   "Recursively replace all BibTeX keys with CSL-defined citations in current dir.

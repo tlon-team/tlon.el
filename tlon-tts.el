@@ -1454,7 +1454,7 @@ SOURCE, LANGUAGE, ENGINE, AUDIO, VOICE and LOCALE are the values to set."
     (tlon-tts-process-notes) ; should be before `tlon-bib-replace-keys-with-citations'
     (tlon-tts-remove-tag-sections) ; should probably be before `tlon-tts-process-listener-cues'
     (tlon-tts-remove-horizontal-lines) ; should be before `tlon-tts-process-paragraphs'
-    (tlon-bib-replace-keys-with-citations nil 'audio) ; should be before `tlon-tts-escape-xml-special-characters'
+    (tlon-bib-replace-keys-with-citations nil 'audio (tlon-tts-get-current-language)) ; should be before `tlon-tts-escape-xml-special-characters'
     (tlon-tts-process-listener-cues) ; should be before `tlon-tts-process-links', `tlon-tts-process-paragraphs'
     (tlon-tts-process-links) ; should probably be before `tlon-tts-strip-inline-formatting'
     (tlon-tts-process-all-abbreviations)
