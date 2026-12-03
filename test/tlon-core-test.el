@@ -8,6 +8,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'ert)
 (require 'tlon-core)
 
@@ -423,6 +424,27 @@
 (ert-deftest tlon-get-number-separator-pattern-unknown-lang ()
   "Return nil for an unknown language code."
   (should (null (tlon-get-number-separator-pattern "xx"))))
+
+;;;; tlon-get-repo-from-dir
+
+(ert-deftest tlon-get-repo-from-dir-through-symlink ()
+  "A directory reached through a symbolic link belongs to the repo it points into."
+  (require (quote files-extras))
+  (let* ((root (file-name-as-directory (make-temp-file "tlon-repos" t)))
+	 (real (file-name-as-directory (expand-file-name "real" root)))
+	 (link (expand-file-name "link" root))
+	 (repo (file-name-as-directory (expand-file-name "uqbar-es" real))))
+    (unwind-protect
+	(progn
+	  (make-directory (expand-file-name "articulos" repo) t)
+	  (make-symbolic-link (directory-file-name real) link)
+	  (let ((paths-dir-tlon-repos real)
+		(paths-dir-split-git real))
+	    (cl-letf (((symbol-function 'tlon-repo-lookup)
+		       (lambda (_key _prop name) (when (equal name "uqbar-es") repo))))
+	      (should (equal (tlon-get-repo-from-dir (expand-file-name "uqbar-es/articulos/" real)) repo))
+	      (should (equal (tlon-get-repo-from-dir (expand-file-name "uqbar-es/articulos/" link)) repo)))))
+      (delete-directory root t))))
 
 (provide 'tlon-core-test)
 ;;; tlon-core-test.el ends here

@@ -900,11 +900,13 @@ an error if the repo is not found. Otherwise, return nil."
 (defun tlon-get-repo-from-dir (dir)
   "Return the repo to which DIR belongs.
 This function correctly handles cases in which the `.git' directory of a repo is
-outside that repo’s directory."
+outside that repo’s directory, and DIRs reached through a symbolic link (such as
+`~/Dropbox' for `~/Library/CloudStorage/Dropbox')."
   (let ((dir-cands
 	 (mapcar (lambda (repo-dir)
 		   (string-trim
-		    (files-extras-get-nth-directory (file-relative-name dir repo-dir))
+		    (files-extras-get-nth-directory
+		     (file-relative-name (file-truename dir) (file-truename repo-dir)))
 		    nil "/"))
 		 (list paths-dir-tlon-repos paths-dir-split-git))))
     (catch 'found
