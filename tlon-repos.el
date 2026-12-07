@@ -153,9 +153,11 @@ those repos, use `tlon-clone-missing-repos'."
 
 ;;;;;; Pull GitHub issues
 
-(defun tlon-pull-issues-in-repo (&optional dir)
+(defun tlon-pull-issues-in-repo (&optional dir job)
   "Pull issues in repository located at DIR.
-If DIR is nil, use the current directory."
+If DIR is nil, use the current directory.  A failure is messaged; when
+JOB is non-nil, it is also passed to `tlon-report-failure' as a failure
+of JOB."
   (interactive)
   (when-let ((default-directory (or dir default-directory))
 	     (name (tlon-repo-lookup :name :dir default-directory))
@@ -164,15 +166,23 @@ If DIR is nil, use the current directory."
     (condition-case err
 	(shut-up (forge--pull repo))
       (error
-       (message "Failed to pull issues in %s: %s" name (error-message-string err))))))
+       (message "Failed to pull issues in %s: %s" name (error-message-string err))
+       (when job
+	 (tlon-report-failure
+	  job (list 'error (format "pulling issues in %s: %s"
+				   name (error-message-string err)))))))))
 
 ;;;###autoload
 (defun tlon-pull-issues-in-all-repos ()
-  "Pull issues in all Tlön repositories."
+  "Pull issues in all Tlön repositories.
+When not called interactively, as from its idle timer, also report each
+repository's failure with `tlon-report-failure'."
   (interactive)
-  (let ((repos (tlon-repo-lookup-all :dir)))
+  (let ((repos (tlon-repo-lookup-all :dir))
+	(job (unless (called-interactively-p 'any)
+	       'tlon-pull-issues-in-all-repos)))
     (dolist (repo repos)
-      (tlon-pull-issues-in-repo repo))))
+      (tlon-pull-issues-in-repo repo job))))
 
 ;;;;;; Search
 

@@ -44,6 +44,17 @@ When set to non-~nil~, the ~tlon~ package emits additional diagnostic messages v
 
 The default value is ~nil~. The type is boolean.
 
+** ~tlon-failure-functions~
+:PROPERTIES:
+:CUSTOM_ID: h:tlon-failure-functions
+:END:
+
+#+vindex: tlon-failure-functions
+#+findex: tlon-report-failure
+An abnormal hook run when a job that runs without a command fails, such as the idle timer's pull of issues in all repositories ([[info:tlon-repos][tlon-repos]]). Each function is called with two arguments: the job, a symbol, and the error, as ~condition-case~ binds it. A command run does not call it: the user sees its errors directly. Use it to send such failures somewhere they will be seen, since a timer's error otherwise reaches only =*Messages*=. The function ~tlon-report-failure~ runs the hook, demoting an error in any hook function to a message so that it cannot stop the job.
+
+The default value is ~nil~.
+
 ** ~tlon-visit-file-other-window~
 :PROPERTIES:
 :CUSTOM_ID: h:tlon-visit-file-other-window

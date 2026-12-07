@@ -46,6 +46,21 @@
   :type 'boolean
   :group 'tlon-core)
 
+(defcustom tlon-failure-functions nil
+  "Functions called when a job that runs without a command fails.
+Each is called with two arguments: JOB, a symbol naming the job, and ERR,
+the error, as `condition-case' binds it.  Only runs started by a timer or
+hook call them; a command shows its errors to the user instead."
+  :type 'hook
+  :group 'tlon-core)
+
+(defun tlon-report-failure (job err)
+  "Pass ERR, a failure of the unattended JOB, to `tlon-failure-functions'.
+An error in one of those functions is demoted to a message, so that it
+cannot stop the job."
+  (with-demoted-errors "tlon-failure-functions: %S"
+    (run-hook-with-args 'tlon-failure-functions job err)))
+
 (defmacro tlon-message-debug (format-string &rest args)
   "Display a message using FORMAT-STRING and ARGS if `tlon-debug' is non-nil."
   `(when tlon-debug

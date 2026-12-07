@@ -65,7 +65,7 @@ This module does not define ~defcustom~ user options. It defines a customization
 - ~tlon-pull-issues-in-repo~ :: Pull issues in the repository located at DIR. If DIR is nil, use the current directory. Only pulls if the repository is tracked in Forge.
 
 #+findex: tlon-pull-issues-in-all-repos
-- ~tlon-pull-issues-in-all-repos~ :: Pull issues in all Tlon repositories. Iterates through all directories returned by ~tlon-repo-lookup-all :dir~ and calls ~tlon-pull-issues-in-repo~ for each.
+- ~tlon-pull-issues-in-all-repos~ :: Pull issues in all Tlon repositories. Iterates through all directories returned by ~tlon-repo-lookup-all :dir~ and calls ~tlon-pull-issues-in-repo~ for each. A repository whose pull fails is messaged; when the function is not called interactively, as from an idle timer, each such failure is also passed to ~tlon-failure-functions~ ([[info:tlon-core][tlon-core]]).
 
 ** Search
 :PROPERTIES:
