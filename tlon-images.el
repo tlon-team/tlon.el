@@ -209,7 +209,8 @@ Percent defaults to `tlon-images-default-brightness-reduction' if nil."
 The logo is a solid rectangle, navy over a red bar, about twice as wide as
 high, in the top right corner. A region of those colours qualifies if it fills
 its bounding box, lies in the top tenth of the image within a twentieth of its
-right edge, and has the red bar along its bottom."
+right edge, and has the red bar along its bottom. The bar may be a separate
+region, a row of blended pixels away: the geometry then covers it too."
   (let* ((size (split-string (shell-command-to-string
                               (format "magick identify -format '%%w %%h' %s"
                                       (shell-quote-argument image)))))
@@ -232,9 +233,21 @@ right edge, and has the red bar along its bottom."
                      (<= 1.4 (/ (float w) h) 2.4)
                      (>= (* 40 w) width)
                      (<= (* 10 y) height)
-                     (<= (* 20 (- width x w)) width)
-                     (tlon-images--red-p image (+ x (/ w 2)) (+ y h -2)))
-            (setq found (list (format "%dx%d+%d+%d" w h x y) x y))))))))
+                     (<= (* 20 (- width x w)) width))
+            (when-let ((bottom (tlon-images--owid-logo-bottom image (+ x (/ w 2)) (+ y h))))
+              (setq found (list (format "%dx%d+%d+%d" w (- bottom y) x y) x y)))))))))
+
+(defun tlon-images--owid-logo-bottom (image x bottom)
+  "Return the row below the logo's red bar in IMAGE, or nil if there is no bar.
+X is a column through the logo and BOTTOM the row below its navy region. The
+bar ends that region (when the region includes it) or starts within three rows
+below it, past blended pixels; it is at most twelve rows high."
+  (let ((row (cl-loop for y from (- bottom 2) to (+ bottom 3)
+                      when (tlon-images--red-p image x y) return y)))
+    (when row
+      (while (and (< row (+ bottom 12)) (tlon-images--red-p image x (1+ row)))
+        (setq row (1+ row)))
+      (1+ row))))
 
 (defun tlon-images--red-p (image x y)
   "Return non-nil if the pixel at X, Y of IMAGE is the logo's red (#ce261e)."
