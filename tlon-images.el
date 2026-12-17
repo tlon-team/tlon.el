@@ -89,6 +89,24 @@ them into vivid colour fringes.")
 The first placeholder is the input image and the second placeholder is the
 output image.")
 
+;; Our World in Data charts carry their logo, a navy block over a red bar, in the
+;; top right corner. Inverting it would misrepresent the brand, so it is put back
+;; from the source after inversion.
+(defconst tlon-images-owid-logo-components
+  (concat "magick %s -alpha off -fuzz 12%% -fill '#00ff00' -opaque '#002147' -opaque '#ce261e' "
+          "-fuzz 0 -fill black +opaque '#00ff00' -fill white -opaque '#00ff00' "
+          "-define connected-components:verbose=true "
+          "-define connected-components:area-threshold=500 -connected-components 8 null:")
+  "Command listing the regions of the Our World in Data logo colours in an image.
+The placeholder is the image. Pixels of the logo's navy and red become white,
+the rest black, and each white region is listed with its bounding box and area.")
+
+(defconst tlon-imagemagick-invert-colors-keeping-region
+  "magick %1$s -channel RGB -negate +channel \\( %1$s -crop %3$s +repage \\) -geometry +%4$d+%5$d -composite %2$s"
+  "Command to invert the colors of an image except one region, copied from it.
+The placeholders are the input image, the output image, the region's geometry
+and its x and y offsets.")
+
 (defconst tlon-imagemagick-make-nontransparent
   "magick %1$s -background %3$s -flatten %2$s"
   "Command to remove the transparent background of an image using `imagemagic'.
@@ -172,10 +190,58 @@ Percent defaults to `tlon-images-default-brightness-reduction' if nil."
   (interactive)
   (let* ((source (tlon-images-read-image source))
          (target (or target (tlon-images-get-themed-file-name source 'dark)))
-         (command (format tlon-imagemagick-invert-colors
-			  (shell-quote-argument source)
-			  (shell-quote-argument target))))
-    (tlon-images-process-image source target command "Inverted colors of `%s'.")))
+         (logo (tlon-images-owid-logo-geometry source))
+         (command (if logo
+                      (format tlon-imagemagick-invert-colors-keeping-region
+                              (shell-quote-argument source)
+                              (shell-quote-argument target)
+                              (car logo) (nth 1 logo) (nth 2 logo))
+                    (format tlon-imagemagick-invert-colors
+			    (shell-quote-argument source)
+			    (shell-quote-argument target)))))
+    (tlon-images-process-image source target command
+                               (if logo
+                                   "Inverted colors of `%s', except the Our World in Data logo."
+                                 "Inverted colors of `%s'."))))
+
+(defun tlon-images-owid-logo-geometry (image)
+  "Return the Our World in Data logo in IMAGE as (GEOMETRY X Y), or nil.
+The logo is a solid rectangle, navy over a red bar, about twice as wide as
+high, in the top right corner. A region of those colours qualifies if it fills
+its bounding box, lies in the top tenth of the image within a twentieth of its
+right edge, and has the red bar along its bottom."
+  (let* ((size (split-string (shell-command-to-string
+                              (format "magick identify -format '%%w %%h' %s"
+                                      (shell-quote-argument image)))))
+         (width (string-to-number (car size)))
+         (height (string-to-number (cadr size)))
+         (output (shell-command-to-string
+                  (format tlon-images-owid-logo-components (shell-quote-argument image))))
+         found)
+    (dolist (line (split-string output "\n") found)
+      (when (and (not found)
+                 (string-match (concat "^ *[0-9]+: \\([0-9]+\\)x\\([0-9]+\\)\\+\\([0-9]+\\)\\+\\([0-9]+\\) "
+                                       "[^ ]+ \\([0-9]+\\) \\(?:srgb(255,255,255)\\|gray(255)\\)")
+                               line))
+        (let ((w (string-to-number (match-string 1 line)))
+              (h (string-to-number (match-string 2 line)))
+              (x (string-to-number (match-string 3 line)))
+              (y (string-to-number (match-string 4 line)))
+              (area (string-to-number (match-string 5 line))))
+          (when (and (>= (* 10 area) (* 9 w h))
+                     (<= 1.4 (/ (float w) h) 2.4)
+                     (>= (* 40 w) width)
+                     (<= (* 10 y) height)
+                     (<= (* 20 (- width x w)) width)
+                     (tlon-images--red-p image (+ x (/ w 2)) (+ y h -2)))
+            (setq found (list (format "%dx%d+%d+%d" w h x y) x y))))))))
+
+(defun tlon-images--red-p (image x y)
+  "Return non-nil if the pixel at X, Y of IMAGE is the logo's red (#ce261e)."
+  (string= "1" (string-trim
+                (shell-command-to-string
+                 (format "magick %s -format '%%[fx:abs(p{%d,%d}.r-0.808)<0.1 && p{%d,%d}.g<0.25 && p{%d,%d}.b<0.25]' info:"
+                         (shell-quote-argument image) x y x y x y)))))
 
 ;;;###autoload
 (defun tlon-images-make-nontransparent (&optional source target background)
