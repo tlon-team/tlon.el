@@ -102,10 +102,22 @@ The placeholder is the image. Pixels of the logo's navy and red become white,
 the rest black, and each white region is listed with its bounding box and area.")
 
 (defconst tlon-imagemagick-invert-colors-keeping-region
-  "magick %1$s -channel RGB -negate +channel \\( %1$s -crop %3$s +repage \\) -geometry +%4$d+%5$d -composite %2$s"
+  (concat "magick %1$s -channel RGB -negate +channel "
+          "\\( %1$s -crop %3$s +repage -channel RGB -fx %4$s +channel \\) -geometry +%5$d+%6$d -composite "
+          "\\( %1$s -crop %7$s +repage \\) -geometry +%8$d+%9$d -composite %2$s")
   "Command to invert the colors of an image except one region, copied from it.
-The placeholders are the input image, the output image, the region's geometry
-and its x and y offsets.")
+The region's edge pixels are blends of its colours with the white page: copied
+as they are, they would draw a light outline on the dark page, and inverted, a
+coloured one. So a band around the edge is redrawn with an `-fx' expression
+that keeps only the region's colour, scaled by its share of the pixel, over
+black. The placeholders are the input image, the output image, the band's
+geometry, the expression, the band's x and y offsets, the region's interior
+geometry (copied unchanged) and its x and y offsets.")
+
+(defconst tlon-images-owid-logo-edge-band '(3 . 2)
+  "Width of the band redrawn around the logo's edge, as (OUTSIDE . INSIDE).
+OUTSIDE is the number of pixels outside the logo's geometry and INSIDE the
+number within it.")
 
 (defconst tlon-imagemagick-make-nontransparent
   "magick %1$s -background %3$s -flatten %2$s"
@@ -192,10 +204,7 @@ Percent defaults to `tlon-images-default-brightness-reduction' if nil."
          (target (or target (tlon-images-get-themed-file-name source 'dark)))
          (logo (tlon-images-owid-logo-geometry source))
          (command (if logo
-                      (format tlon-imagemagick-invert-colors-keeping-region
-                              (shell-quote-argument source)
-                              (shell-quote-argument target)
-                              (car logo) (nth 1 logo) (nth 2 logo))
+                      (tlon-images--invert-keeping-logo-command source target logo)
                     (format tlon-imagemagick-invert-colors
 			    (shell-quote-argument source)
 			    (shell-quote-argument target)))))
@@ -203,6 +212,50 @@ Percent defaults to `tlon-images-default-brightness-reduction' if nil."
                                (if logo
                                    "Inverted colors of `%s', except the Our World in Data logo."
                                  "Inverted colors of `%s'."))))
+
+(defun tlon-images--invert-keeping-logo-command (source target logo)
+  "Return the command inverting SOURCE into TARGET except LOGO.
+LOGO is the Our World in Data logo, as `tlon-images-owid-logo-geometry'
+returns it. Its navy and red are sampled from SOURCE, inside the navy block's
+top left corner and in the middle of the red bar, since charts render them
+slightly off OWID's own colours."
+  (pcase-let* ((`(,geometry ,x ,y) logo)
+               (`(,w ,h) (mapcar #'string-to-number
+                                 (split-string (car (split-string geometry "+")) "x")))
+               (`(,outside . ,inside) tlon-images-owid-logo-edge-band)
+               (x0 (max 0 (- x outside)))
+               (y0 (max 0 (- y outside)))
+               (navy (tlon-images--mean-colour source (+ x inside 1) (+ y inside 1)))
+               (red (tlon-images--mean-colour source (+ x (/ w 2)) (+ y h -3))))
+    (format tlon-imagemagick-invert-colors-keeping-region
+            (shell-quote-argument source)
+            (shell-quote-argument target)
+            (format "%dx%d+%d+%d" (- (+ x w outside) x0) (- (+ y h outside) y0) x0 y0)
+            (shell-quote-argument (tlon-images--logo-edge-fx navy red))
+            x0 y0
+            (format "%dx%d+%d+%d" (- w (* 2 inside)) (- h (* 2 inside)) (+ x inside) (+ y inside))
+            (+ x inside) (+ y inside))))
+
+(defun tlon-images--logo-edge-fx (navy red)
+  "Return the `-fx' expression redrawing the logo's edge over black.
+NAVY and RED are the logo's colours, as lists of three numbers from 0 to 1. A
+pixel is a blend of one of them, red if its red exceeds its blue, and white;
+its share of that colour follows from its lowest channel, white's being 1."
+  (pcase-let ((`(,nr ,ng ,nb) navy)
+              (`(,rr ,rg ,rb) red))
+    (format (concat "mn=min(u.r,min(u.g,u.b)); rd=(u.r>u.b+0.15); cm=rd?%f:%f; "
+                    "aa=max(0,min(1,(1-mn)/(1-cm))); "
+                    "aa*(rd?channel(%f,%f,%f,0,0):channel(%f,%f,%f,0,0))")
+            (min rr rg rb) (min nr ng nb) rr rg rb nr ng nb)))
+
+(defun tlon-images--mean-colour (image x y)
+  "Return the mean colour of the 3x3 pixels of IMAGE centred on X, Y.
+The colour is a list of three numbers from 0 to 1."
+  (mapcar #'string-to-number
+          (split-string
+           (shell-command-to-string
+            (format "magick %s -alpha off -crop 3x3+%d+%d +repage -scale '1x1!' -format '%%[fx:r] %%[fx:g] %%[fx:b]' info:"
+                    (shell-quote-argument image) (1- x) (1- y))))))
 
 (defun tlon-images-owid-logo-geometry (image)
   "Return the Our World in Data logo in IMAGE as (GEOMETRY X Y), or nil.
