@@ -256,6 +256,37 @@ Ebib leaves the buffers of its loaded databases read-only."
   (let* ((diff "@@ -1,3 +1,3 @@\n-@article{modkey,\n-  title={Old}\n-}\n+@article{modkey,\n+  title={New}\n+}\n")
          (result (tlon-db--get-changed-keys-from-diff diff)))
     (should (member "modkey" (plist-get result :modified)))))
+;;;; tlon-db-move-entry
+
+(ert-deftest tlon-db-move-entry-reloads-db-by-file ()
+  "Moving an entry reloads the db database wherever Ebib lists it."
+  (let* ((source (make-temp-file "tlon-source-" nil ".bib" "@misc{MoveA,\n  title = {A}\n}\n"))
+         (db-file (make-temp-file "tlon-db-" nil ".bib"))
+         (tlon-file-db db-file)
+         (tlon-file-db-upstream (concat db-file ".upstream"))
+         (other (ebib-db-new-database)) (db (ebib-db-new-database))
+         (ebib--databases (list db other))
+         reloaded)
+    (ebib-db-set-filename db-file db)
+    (ebib-db-set-filename source other)
+    (unwind-protect
+        (cl-letf (((symbol-function 'tlon-ensure-bib) #'ignore)
+                  ((symbol-function 'citar-extras-goto-bibtex-entry)
+                   (lambda (key)
+                     (set-buffer (find-file-noselect source))
+                     (bibtex-mode)
+                     (bibtex-search-entry key)))
+                  ((symbol-function 'tlon-db-post-entry) (lambda (&rest _) t))
+                  ((symbol-function 'run-with-timer) #'ignore)
+                  ((symbol-function 'ebib-extras-reload-database-no-confirm)
+                   (lambda (database) (push database reloaded))))
+          (should (save-current-buffer (tlon-db-move-entry "MoveA")))
+          (should (equal reloaded (list db))))
+      (when-let* ((buffer (find-buffer-visiting source)))
+        (with-current-buffer buffer (set-buffer-modified-p nil))
+        (kill-buffer buffer))
+      (delete-file source)
+      (delete-file db-file))))
 
 (provide 'tlon-db-test)
 ;;; tlon-db-test.el ends here

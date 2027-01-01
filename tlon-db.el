@@ -456,7 +456,6 @@ non-nil; the buffer's read-only state is left unchanged."
 (declare-function tlon-ensure-bib "tlon-bib")
 (declare-function ebib-extras-reload-database-no-confirm "ebib-extras")
 (declare-function citar-extras-goto-bibtex-entry "citar-extras")
-(declare-function ebib-extras-get-db-number "ebib-extras")
 ;;;###autoload
 (defun tlon-db-move-entry (&optional key)
   "Move the entry with KEY to the database.
@@ -484,30 +483,14 @@ If KEY is nil, use the key of the entry at point."
             (save-buffer)
             (unless (memq (current-buffer) open-buffers)
               (kill-buffer))
-            (let* ((db-index (ebib-extras-get-db-number tlon-file-db))
-                   (db (tlon-db--get-ebib-database db-index)))
-              (if db
-                  (ebib-extras-reload-database-no-confirm db)
-                (message "Ebib database for %s not found; skipped reload" tlon-file-db)))
+            (if-let* ((db (ebib--get-db-from-filename tlon-file-db)))
+                (ebib-extras-reload-database-no-confirm db)
+              (message "Ebib database for %s not found; skipped reload" tlon-file-db))
             (run-with-timer 3 nil
                             (lambda ()
                               (message "Entry \"%s\" added to db and removed from \"%s\"." key filename)))
             t)
         (user-error "Posting \"%s\" failed; entry not removed" key)))))
-
-(defun tlon-db--get-ebib-database (db-index)
-  "Return the Ebib database object at DB-INDEX or nil if not found.
-Handles both vector and list representations of `ebib--databases'."
-  (cond
-   ((and (vectorp ebib--databases)
-         (integerp db-index)
-         (>= db-index 0)
-         (< db-index (length ebib--databases)))
-    (aref ebib--databases db-index))
-   ((and (listp ebib--databases)
-         (integerp db-index))
-    (nth db-index ebib--databases))
-   (t nil)))
 
 (declare-function tlon-yaml-get-key "tlon-yaml")
 (declare-function tlon-get-bibtex-key "tlon-yaml")
